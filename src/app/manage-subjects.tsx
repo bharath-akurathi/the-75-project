@@ -14,29 +14,205 @@ import * as Haptics from 'expo-haptics';
 import { Colors } from '@/theme/colors';
 import { Typography } from '@/theme/typography';
 import { Spacing, BorderRadius } from '@/theme/spacing';
-import { getAllSubjects, addSubject, renameSubject, deleteSubject, updateSubjectOffsets, getPreferences, type Subject } from '@/lib/database/queries';
-import { calculatePerSubject, type SubjectResult } from '@/lib/database/calculations';
+import { getAllSubjects, addSubject, renameSubject, deleteSubject, updateSubjectOffsets, getPreferences, type Subject } from '@/database/queries';
+import {
+  calculatePerSubject,
+  getSubjectAttendanceHistory,
+  type ClassAttendanceStatus,
+  type SubjectClassEntry,
+  type SubjectResult,
+} from '@/database/calculations';
+import { formatDateDisplay, formatTime, parseDate } from '@/utils/dateHelpers';
+
+type HistoryFilter = 'all' | 'attended' | 'absent';
+
+const DEFAULT_VISIBLE_LOGS = 15;
+
+const STATUS_META: Record<
+  ClassAttendanceStatus,
+  { label: string; bg: string; border: string; text: string }
+> = {
+  attended: {
+    label: 'Attended',
+    bg: Colors.present.bg,
+    border: Colors.present.border,
+    text: Colors.present.text,
+  },
+  absent: {
+    label: 'Absent',
+    bg: Colors.absent.bg,
+    border: Colors.absent.border,
+    text: Colors.absent.text,
+  },
+  cancelled: {
+    label: 'Cancelled',
+    bg: Colors.cancelled.bg,
+    border: Colors.cancelled.border,
+    text: Colors.cancelled.text,
+  },
+};
+
+function formatSignedOffset(value: number): string {
+  return value > 0 ? `+${value}` : `${value}`;
+}
+
+interface SubjectHistorySectionProps {
+  entries: SubjectClassEntry[];
+  hasSemesterStart: boolean;
+  manualHeldOffset: number;
+  manualAttendedOffset: number;
+  filter: HistoryFilter;
+  showAll: boolean;
+  onFilterChange: (filter: HistoryFilter) => void;
+  onToggleShowAll: () => void;
+}
+
+/**
+ * Renders the inline day-by-day class attendance log inside a subject card.
+ */
+function SubjectHistorySection({
+  entries,
+  hasSemesterStart,
+  manualHeldOffset,
+  manualAttendedOffset,
+  filter,
+  showAll,
+  onFilterChange,
+  onToggleShowAll,
+}: SubjectHistorySectionProps) {
+  if (!hasSemesterStart) {
+    return (
+      <View style={styles.historyContainer}>
+        <Text style={styles.historyEmptyText}>
+          Set your semester start date in Settings to see daily class history.
+        </Text>
+      </View>
+    );
+  }
+
+  const attendedCount = entries.filter((e) => e.status === 'attended').length;
+  const absentCount = entries.filter((e) => e.status === 'absent').length;
+  const filtered = filter === 'all' ? entries : entries.filter((e) => e.status === filter);
+  const visibleEntries = showAll ? filtered : filtered.slice(0, DEFAULT_VISIBLE_LOGS);
+  const hasManualOffset = manualHeldOffset !== 0 || manualAttendedOffset !== 0;
+
+  return (
+    <View style={styles.historyContainer}>
+      {hasManualOffset && (
+        <Text style={styles.manualOffsetNote}>
+          Includes manual adjustment ({formatSignedOffset(manualHeldOffset)} held,{' '}
+          {formatSignedOffset(manualAttendedOffset)} attended)
+        </Text>
+      )}
+
+      {entries.length === 0 ? (
+        <Text style={styles.historyEmptyText}>
+          No scheduled classes found for this subject yet.
+        </Text>
+      ) : (
+        <>
+          <View style={styles.filterRow}>
+            {(
+              [
+                { key: 'all', label: `All (${entries.length})` },
+                { key: 'attended', label: `Attended (${attendedCount})` },
+                { key: 'absent', label: `Absent (${absentCount})` },
+              ] as const
+            ).map((tab) => {
+              const active = filter === tab.key;
+              return (
+                <TouchableOpacity
+                  key={tab.key}
+                  style={[styles.filterChip, active && styles.filterChipActive]}
+                  onPress={() => onFilterChange(tab.key)}
+                >
+                  <Text style={[styles.filterChipText, active && styles.filterChipTextActive]}>
+                    {tab.label}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
+          </View>
+
+          {filtered.length === 0 ? (
+            <Text style={styles.historyEmptyText}>
+              No {filter} classes recorded for this subject.
+            </Text>
+          ) : (
+            <View style={styles.historyList}>
+              {visibleEntries.map((entry, idx) => {
+                const meta = STATUS_META[entry.status];
+                const dateLabel = formatDateDisplay(parseDate(entry.date));
+                const periodLabel =
+                  entry.startTime && entry.endTime
+                    ? `P${entry.periodNum} · ${formatTime(entry.startTime)} - ${formatTime(entry.endTime)}`
+                    : `Period ${entry.periodNum}`;
+
+                return (
+                  <View key={`${entry.date}-${entry.periodNum}-${idx}`} style={styles.historyRow}>
+                    <View style={styles.historyRowInfo}>
+                      <Text style={styles.historyDate}>{dateLabel}</Text>
+                      <Text style={styles.historyPeriod}>{periodLabel}</Text>
+                    </View>
+                    <View
+                      style={[
+                        styles.statusBadge,
+                        { backgroundColor: meta.bg, borderColor: meta.border },
+                      ]}
+                    >
+                      <Text style={[styles.statusBadgeText, { color: meta.text }]}>
+                        {meta.label}
+                      </Text>
+                    </View>
+                  </View>
+                );
+              })}
+
+              {filtered.length > DEFAULT_VISIBLE_LOGS && (
+                <TouchableOpacity style={styles.showMoreButton} onPress={onToggleShowAll}>
+                  <Text style={styles.showMoreText}>
+                    {showAll ? 'Show recent' : `Show all (${filtered.length})`}
+                  </Text>
+                </TouchableOpacity>
+              )}
+            </View>
+          )}
+        </>
+      )}
+    </View>
+  );
+}
 
 export default function ManageSubjectsScreen() {
   const router = useRouter();
   const db = useSQLiteContext();
   const [subjects, setSubjects] = useState<Subject[]>([]);
   const [subjectStats, setSubjectStats] = useState<SubjectResult[]>([]);
-  
+  const [subjectHistory, setSubjectHistory] = useState<Record<number, SubjectClassEntry[]>>({});
+  const [hasSemesterStart, setHasSemesterStart] = useState(false);
+  const [expandedSubjectId, setExpandedSubjectId] = useState<number | null>(null);
+  const [historyFilter, setHistoryFilter] = useState<HistoryFilter>('all');
+  const [showAllHistory, setShowAllHistory] = useState(false);
+
   const [newSubjectName, setNewSubjectName] = useState('');
-  const [editingSubjectId, setEditingSubjectId] = useState<string | null>(null);
+  const [editingSubjectId, setEditingSubjectId] = useState<number | null>(null);
   const [editingSubjectName, setEditingSubjectName] = useState('');
 
   const loadSubjects = useCallback(async () => {
-    const data = await getAllSubjects(db);
+    const [data, prefs] = await Promise.all([getAllSubjects(db), getPreferences(db)]);
     setSubjects(data);
+    setHasSemesterStart(Boolean(prefs.semester_start));
 
-    const prefs = await getPreferences(db);
     if (prefs.semester_start) {
-      const stats = await calculatePerSubject(db, prefs.semester_start);
+      const [stats, history] = await Promise.all([
+        calculatePerSubject(db, prefs.semester_start),
+        getSubjectAttendanceHistory(db, prefs.semester_start),
+      ]);
       setSubjectStats(stats);
+      setSubjectHistory(history);
     } else {
       setSubjectStats([]);
+      setSubjectHistory({});
     }
   }, [db]);
 
@@ -54,7 +230,7 @@ export default function ManageSubjectsScreen() {
     await loadSubjects();
   };
 
-  const handleRenameSubject = async (id: string) => {
+  const handleRenameSubject = async (id: number) => {
     if (!editingSubjectName.trim()) return;
     await renameSubject(db, id, editingSubjectName.trim());
     setEditingSubjectId(null);
@@ -62,14 +238,14 @@ export default function ManageSubjectsScreen() {
     await loadSubjects();
   };
 
-  const handleDeleteSubject = async (id: string, name: string) => {
+  const handleDeleteSubject = async (id: number, name: string) => {
     // In a real app we might show an alert here.
     await deleteSubject(db, id);
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
     await loadSubjects();
   };
 
-  const handleManualOffset = async (subjectId: string, heldChange: number, attendedChange: number) => {
+  const handleManualOffset = async (subjectId: number, heldChange: number, attendedChange: number) => {
     const subject = subjects.find(s => s.id === subjectId);
     const stat = subjectStats.find(s => s.subjectId === subjectId);
     if (!subject) return;
@@ -113,7 +289,7 @@ export default function ManageSubjectsScreen() {
 
       <ScrollView style={styles.content} contentContainerStyle={styles.contentInner}>
         <Text style={styles.description}>
-          Manually tweak classes held or attended if you missed logging them on a specific day.
+          Tweak held/attended counts or expand a subject below to view which classes you attended by day.
         </Text>
 
         {/* Add Subject */}
@@ -137,6 +313,18 @@ export default function ManageSubjectsScreen() {
           const stat = subjectStats.find(s => s.subjectId === subject.id);
           const displayHeld = stat ? stat.held : subject.manual_held_offset;
           const displayAttended = stat ? stat.attended : subject.manual_attended_offset;
+          const entries = subjectHistory[subject.id] ?? [];
+          const attendedLogCount = entries.filter(e => e.status === 'attended').length;
+          const absentLogCount = entries.filter(e => e.status === 'absent').length;
+          const isExpanded = expandedSubjectId === subject.id;
+
+          const historySummary = !hasSemesterStart
+            ? 'Set semester start'
+            : entries.length === 0
+              ? 'No scheduled classes'
+              : absentLogCount > 0
+                ? `${attendedLogCount} attended · ${absentLogCount} absent`
+                : `${attendedLogCount} attended`;
 
           return (
           <View key={subject.id} style={styles.subjectCard}>
@@ -157,53 +345,98 @@ export default function ManageSubjectsScreen() {
                 </TouchableOpacity>
               </View>
             ) : (
-              <View style={styles.subjectRow}>
-                <View style={{ flex: 1 }}>
-                  <Text style={styles.subjectName} numberOfLines={1}>{subject.name}</Text>
-                  
-                  {/* Manual adjustments */}
-                  <View style={styles.manualAdjustments}>
-                    <View style={styles.manualStat}>
-                      <Text style={styles.manualStatLabel}>Held:</Text>
-                      <TouchableOpacity onPress={() => handleManualOffset(subject.id, -1, 0)} hitSlop={8}>
-                        <Ionicons name="remove-circle-outline" size={20} color={Colors.dark.textMuted} />
-                      </TouchableOpacity>
-                      <Text style={styles.manualStatValue}>{displayHeld}</Text>
-                      <TouchableOpacity onPress={() => handleManualOffset(subject.id, 1, 0)} hitSlop={8}>
-                        <Ionicons name="add-circle-outline" size={20} color={Colors.dark.textMuted} />
-                      </TouchableOpacity>
+              <>
+                <View style={styles.subjectRow}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.subjectName} numberOfLines={1}>{subject.name}</Text>
+
+                    {/* Manual adjustments */}
+                    <View style={styles.manualAdjustments}>
+                      <View style={styles.manualStat}>
+                        <Text style={styles.manualStatLabel}>Held:</Text>
+                        <TouchableOpacity onPress={() => handleManualOffset(subject.id, -1, 0)} hitSlop={8}>
+                          <Ionicons name="remove-circle-outline" size={20} color={Colors.dark.textMuted} />
+                        </TouchableOpacity>
+                        <Text style={styles.manualStatValue}>{displayHeld}</Text>
+                        <TouchableOpacity onPress={() => handleManualOffset(subject.id, 1, 0)} hitSlop={8}>
+                          <Ionicons name="add-circle-outline" size={20} color={Colors.dark.textMuted} />
+                        </TouchableOpacity>
+                      </View>
+                      <View style={styles.manualStat}>
+                        <Text style={styles.manualStatLabel}>Attended:</Text>
+                        <TouchableOpacity onPress={() => handleManualOffset(subject.id, 0, -1)} hitSlop={8}>
+                          <Ionicons name="remove-circle-outline" size={20} color={Colors.dark.textMuted} />
+                        </TouchableOpacity>
+                        <Text style={styles.manualStatValue}>{displayAttended}</Text>
+                        <TouchableOpacity onPress={() => handleManualOffset(subject.id, 0, 1)} hitSlop={8}>
+                          <Ionicons name="add-circle-outline" size={20} color={Colors.dark.textMuted} />
+                        </TouchableOpacity>
+                      </View>
                     </View>
-                    <View style={styles.manualStat}>
-                      <Text style={styles.manualStatLabel}>Attended:</Text>
-                      <TouchableOpacity onPress={() => handleManualOffset(subject.id, 0, -1)} hitSlop={8}>
-                        <Ionicons name="remove-circle-outline" size={20} color={Colors.dark.textMuted} />
-                      </TouchableOpacity>
-                      <Text style={styles.manualStatValue}>{displayAttended}</Text>
-                      <TouchableOpacity onPress={() => handleManualOffset(subject.id, 0, 1)} hitSlop={8}>
-                        <Ionicons name="add-circle-outline" size={20} color={Colors.dark.textMuted} />
-                      </TouchableOpacity>
-                    </View>
+                  </View>
+
+                  <View style={styles.subjectActions}>
+                    <TouchableOpacity
+                      onPress={() => {
+                        setEditingSubjectId(subject.id);
+                        setEditingSubjectName(subject.name);
+                      }}
+                      hitSlop={8}
+                    >
+                      <Ionicons name="pencil-outline" size={16} color={Colors.dark.textMuted} />
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      onPress={() => handleDeleteSubject(subject.id, subject.name)}
+                      hitSlop={8}
+                    >
+                      <Ionicons name="trash-outline" size={16} color={Colors.dark.textMuted} />
+                    </TouchableOpacity>
                   </View>
                 </View>
 
-                <View style={styles.subjectActions}>
-                  <TouchableOpacity
-                    onPress={() => {
-                      setEditingSubjectId(subject.id);
-                      setEditingSubjectName(subject.name);
+                <TouchableOpacity
+                  style={styles.historyToggle}
+                  onPress={() => {
+                    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                    if (isExpanded) {
+                      setExpandedSubjectId(null);
+                    } else {
+                      setExpandedSubjectId(subject.id);
+                      setHistoryFilter('all');
+                      setShowAllHistory(false);
+                    }
+                  }}
+                >
+                  <View style={styles.historyToggleLeft}>
+                    <Ionicons name="calendar-outline" size={14} color={Colors.amber} />
+                    <Text style={styles.historyToggleLabel}>Class Log</Text>
+                  </View>
+                  <View style={styles.historyToggleRight}>
+                    <Text style={styles.historyToggleSummary}>{historySummary}</Text>
+                    <Ionicons
+                      name={isExpanded ? 'chevron-up' : 'chevron-down'}
+                      size={16}
+                      color={Colors.dark.textMuted}
+                    />
+                  </View>
+                </TouchableOpacity>
+
+                {isExpanded && (
+                  <SubjectHistorySection
+                    entries={entries}
+                    hasSemesterStart={hasSemesterStart}
+                    manualHeldOffset={subject.manual_held_offset}
+                    manualAttendedOffset={subject.manual_attended_offset}
+                    filter={historyFilter}
+                    showAll={showAllHistory}
+                    onFilterChange={(next) => {
+                      setHistoryFilter(next);
+                      setShowAllHistory(false);
                     }}
-                    hitSlop={8}
-                  >
-                    <Ionicons name="pencil-outline" size={16} color={Colors.dark.textMuted} />
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    onPress={() => handleDeleteSubject(subject.id, subject.name)}
-                    hitSlop={8}
-                  >
-                    <Ionicons name="trash-outline" size={16} color={Colors.dark.textMuted} />
-                  </TouchableOpacity>
-                </View>
-              </View>
+                    onToggleShowAll={() => setShowAllHistory((prev) => !prev)}
+                  />
+                )}
+              </>
             )}
           </View>
         );
@@ -338,5 +571,119 @@ const styles = StyleSheet.create({
     fontWeight: Typography.weight.semibold,
     minWidth: 20,
     textAlign: 'center',
+  },
+  historyToggle: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: Spacing.md,
+    paddingTop: Spacing.sm,
+    borderTopWidth: 1,
+    borderTopColor: Colors.dark.border,
+  },
+  historyToggleLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  historyToggleLabel: {
+    fontSize: Typography.size.xs,
+    fontWeight: Typography.weight.semibold,
+    color: Colors.dark.textSecondary,
+  },
+  historyToggleRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  historyToggleSummary: {
+    fontSize: Typography.size.xs,
+    color: Colors.dark.textMuted,
+  },
+  historyContainer: {
+    marginTop: Spacing.sm,
+    paddingTop: Spacing.sm,
+    borderTopWidth: 1,
+    borderTopColor: Colors.dark.borderLight,
+    gap: Spacing.sm,
+  },
+  manualOffsetNote: {
+    fontSize: Typography.size.xs,
+    color: Colors.amber,
+  },
+  historyEmptyText: {
+    fontSize: Typography.size.xs,
+    color: Colors.dark.textMuted,
+    fontStyle: 'italic',
+    paddingVertical: Spacing.xs,
+  },
+  filterRow: {
+    flexDirection: 'row',
+    gap: Spacing.xs,
+  },
+  filterChip: {
+    paddingVertical: 4,
+    paddingHorizontal: Spacing.sm,
+    borderRadius: BorderRadius.sm,
+    backgroundColor: Colors.dark.bgElevated,
+    borderWidth: 1,
+    borderColor: Colors.dark.border,
+  },
+  filterChipActive: {
+    backgroundColor: Colors.rose,
+    borderColor: Colors.rose,
+  },
+  filterChipText: {
+    fontSize: Typography.size.xs,
+    color: Colors.dark.textSecondary,
+  },
+  filterChipTextActive: {
+    color: '#fff',
+    fontWeight: Typography.weight.semibold,
+  },
+  historyList: {
+    gap: 6,
+  },
+  historyRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: Colors.dark.bgElevated,
+    borderRadius: BorderRadius.sm,
+    paddingVertical: Spacing.xs + 2,
+    paddingHorizontal: Spacing.sm,
+  },
+  historyRowInfo: {
+    flex: 1,
+    marginRight: Spacing.sm,
+  },
+  historyDate: {
+    fontSize: Typography.size.xs,
+    fontWeight: Typography.weight.semibold,
+    color: Colors.dark.text,
+  },
+  historyPeriod: {
+    fontSize: Typography.size.xs,
+    color: Colors.dark.textMuted,
+    marginTop: 1,
+  },
+  statusBadge: {
+    paddingVertical: 2,
+    paddingHorizontal: Spacing.sm,
+    borderRadius: BorderRadius.sm,
+    borderWidth: 1,
+  },
+  statusBadgeText: {
+    fontSize: Typography.size.xs,
+    fontWeight: Typography.weight.semibold,
+  },
+  showMoreButton: {
+    alignItems: 'center',
+    paddingVertical: Spacing.xs + 2,
+  },
+  showMoreText: {
+    fontSize: Typography.size.xs,
+    fontWeight: Typography.weight.semibold,
+    color: Colors.amber,
   },
 });

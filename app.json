@@ -4,32 +4,25 @@
     "slug": "the-75-project",
     "version": "1.0.0",
     "orientation": "portrait",
-    "icon": "./assets/images/icon.png",
+    "icon": "./logos/logo.png",
     "scheme": "the75project",
-    "userInterfaceStyle": "automatic",
+    "userInterfaceStyle": "dark",
     "ios": {
-      "supportsTablet": false,
-      "bundleIdentifier": "com.the75project.app",
-      "infoPlist": {
-        "NSCameraUsageDescription": "Used to photograph your timetable for automatic extraction",
-        "NSPhotoLibraryUsageDescription": "Used to select timetable photos and evidence attachments"
-      }
+      "icon": "./logos/logo.png",
+      "bundleIdentifier": "com.the75project.app"
     },
     "android": {
       "package": "com.the75project.app",
       "adaptiveIcon": {
-        "backgroundColor": "#1C1917",
-        "foregroundImage": "./assets/images/android-icon-foreground.png",
+        "backgroundColor": "#0C0A09",
+        "foregroundImage": "./logos/logo.png",
         "backgroundImage": "./assets/images/android-icon-background.png",
         "monochromeImage": "./assets/images/android-icon-monochrome.png"
       },
-      "permissions": [
-        "CAMERA",
-        "READ_EXTERNAL_STORAGE"
-      ]
+      "predictiveBackGestureEnabled": false
     },
     "web": {
-      "output": "single",
+      "output": "static",
       "favicon": "./assets/images/favicon.png"
     },
     "plugins": [
@@ -37,29 +30,24 @@
       [
         "expo-splash-screen",
         {
-          "backgroundColor": "#1C1917",
+          "backgroundColor": "#0C0A09",
           "image": "./assets/images/splash-icon.png",
           "imageWidth": 76
         }
       ],
       "expo-sqlite",
-      "expo-secure-store",
-      [
-        "expo-notifications",
-        {
-          "icon": "./assets/images/notification-icon.png",
-          "color": "#E11D48"
-        }
-      ]
+      "@react-native-community/datetimepicker"
     ],
     "experiments": {
       "typedRoutes": true,
       "reactCompiler": true
     },
     "extra": {
+      "router": {},
       "eas": {
-        "projectId": ""
+        "projectId": "01c1b97d-1370-435d-979a-3a3d91654cd6"
       }
-    }
+    },
+    "owner": "bharathakurathi"
   }
 }

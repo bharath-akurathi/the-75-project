@@ -19,7 +19,6 @@ import { useRouter, useFocusEffect } from 'expo-router';
 import DateTimePicker from '@react-native-community/datetimepicker';
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
-import { useAuth } from '@/lib/auth/AuthContext';
 import {
   getPreferences,
   setCalculationMode,
@@ -36,8 +35,8 @@ import {
   setSemesterEnd as setSemesterEndDB,
   setExamDates as setExamDatesDB,
   updateSubjectOffsets,
-} from '@/lib/database/queries';
-import type { Subject, TimetableSlotWithSubject, UserPreferences, PeriodTiming } from '@/lib/database/queries';
+} from '@/database/queries';
+import type { Subject, TimetableSlotWithSubject, UserPreferences, PeriodTiming } from '@/database/queries';
 import { JsonPasteModal } from '@/components/JsonPasteModal';
 import { validateTimetableJson, extractUniqueSubjects } from '@/utils/jsonValidator';
 import { formatDate, formatDateDisplay, parseDate } from '@/utils/dateHelpers';
@@ -49,7 +48,6 @@ import { Spacing, BorderRadius } from '@/theme/spacing';
 const DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
 export default function SettingsScreen() {
-  const { user } = useAuth();
   const db = useSQLiteContext();
   const [prefs, setPrefs] = useState<UserPreferences | null>(null);
   const [subjects, setSubjects] = useState<Subject[]>([]);
@@ -66,7 +64,7 @@ export default function SettingsScreen() {
   const [showAddSlot, setShowAddSlot] = useState(false);
   const [addSlotDay, setAddSlotDay] = useState('Monday');
   const [addSlotPeriod, setAddSlotPeriod] = useState('');
-  const [addSlotSubjectName, setAddSlotSubjectName] = useState('');
+  const [addSlotSubjectId, setAddSlotSubjectId] = useState<number | null>(null);
 
   const loadData = useCallback(async () => {
     const p = await getPreferences(db);
@@ -122,15 +120,15 @@ export default function SettingsScreen() {
   };
 
 
-  const handleDeleteSlot = async (slotId: string) => {
+  const handleDeleteSlot = async (slotId: number) => {
     await deleteSlot(db, slotId);
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     await loadData();
   };
 
   const handleAddSlot = async () => {
-    if (!addSlotSubjectName.trim() || !addSlotPeriod.trim()) {
-      Alert.alert('Incomplete', 'Select or enter a subject and a period number.');
+    if (!addSlotSubjectId || !addSlotPeriod.trim()) {
+      Alert.alert('Incomplete', 'Select a subject and enter a period number.');
       return;
     }
     const periodNum = parseInt(addSlotPeriod, 10);
@@ -138,29 +136,8 @@ export default function SettingsScreen() {
       Alert.alert('Invalid', 'Period must be a positive number.');
       return;
     }
-
-    // Uniqueness validation
-    const exists = slots.some(s => s.day_of_week === addSlotDay && s.period_num === periodNum);
-    if (exists) {
-      Alert.alert('Duplicate Period', `Period ${periodNum} already exists on ${addSlotDay}.`);
-      return;
-    }
-
-    let subjectId: string;
-    const existingSubject = subjects.find(
-      s => s.name.toLowerCase() === addSlotSubjectName.trim().toLowerCase()
-    );
-
-    if (existingSubject) {
-      subjectId = existingSubject.id;
-      Alert.alert('Subject Matched', `Mapped this slot to existing subject: ${existingSubject.name}`);
-    } else {
-      subjectId = await addSubject(db, addSlotSubjectName.trim());
-    }
-
-    await addSlot(db, addSlotDay, periodNum, subjectId);
+    await addSlot(db, addSlotDay, periodNum, addSlotSubjectId);
     setAddSlotPeriod('');
-    setAddSlotSubjectName('');
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     await loadData();
   };
@@ -175,7 +152,7 @@ export default function SettingsScreen() {
     try {
       const uniqueSubjects = extractUniqueSubjects(result.data);
       const existingSubjects = await getAllSubjects(db);
-      const subjectMap: Record<string, string> = {};
+      const subjectMap: Record<string, number> = {};
 
       // Map existing subjects
       for (const s of existingSubjects) {
@@ -260,25 +237,6 @@ export default function SettingsScreen() {
         contentContainerStyle={styles.contentInner}
         showsVerticalScrollIndicator={false}
       >
-        {/* Guest Mode Sign-In Upgrade */}
-        {!user && (
-          <View style={styles.authUpgradeCard}>
-            <View style={styles.authUpgradeIcon}>
-              <Ionicons name="cloud-offline" size={24} color={Colors.amber} />
-            </View>
-            <View style={styles.authUpgradeText}>
-              <Text style={styles.authUpgradeTitle}>Guest Mode Active</Text>
-              <Text style={styles.authUpgradeSubtitle}>Sign in to backup your data and join class groups.</Text>
-            </View>
-            <TouchableOpacity 
-              style={styles.authUpgradeButton}
-              onPress={() => router.push('/(auth)/welcome')}
-            >
-              <Text style={styles.authUpgradeButtonText}>Sign In</Text>
-            </TouchableOpacity>
-          </View>
-        )}
-
         {/* Calculation Mode */}
         <Text style={styles.sectionLabel}>CALCULATION MODE</Text>
         <TouchableOpacity style={styles.settingCard} onPress={handleModeToggle}>
@@ -419,7 +377,7 @@ export default function SettingsScreen() {
           <Text style={[styles.importButtonText, { color: Colors.rose }]}>Add Slot Manually</Text>
         </TouchableOpacity>
 
-        {showAddSlot && (
+        {showAddSlot && subjects.length > 0 && (
           <View style={styles.addSlotForm}>
             <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.dayChips}>
               {DAYS.map((day) => (
@@ -435,39 +393,28 @@ export default function SettingsScreen() {
               ))}
             </ScrollView>
 
-            <View style={{ flexDirection: 'row', gap: Spacing.md, marginBottom: Spacing.md }}>
-              <TextInput
-                style={[styles.slotInput, { flex: 0.3, marginBottom: 0 }]}
-                value={addSlotPeriod}
-                onChangeText={setAddSlotPeriod}
-                placeholder="Period #"
-                placeholderTextColor={Colors.dark.textMuted}
-                keyboardType="numeric"
-              />
-              <TextInput
-                style={[styles.slotInput, { flex: 0.7, marginBottom: 0 }]}
-                value={addSlotSubjectName}
-                onChangeText={setAddSlotSubjectName}
-                placeholder="Subject Name"
-                placeholderTextColor={Colors.dark.textMuted}
-              />
-            </View>
+            <TextInput
+              style={styles.slotInput}
+              value={addSlotPeriod}
+              onChangeText={setAddSlotPeriod}
+              placeholder="Period #"
+              placeholderTextColor={Colors.dark.textMuted}
+              keyboardType="numeric"
+            />
 
-            {subjects.length > 0 && (
-              <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.subjectChips}>
-                {subjects.map((s) => (
-                  <TouchableOpacity
-                    key={s.id}
-                    style={[styles.subjectChip, addSlotSubjectName.trim().toLowerCase() === s.name.toLowerCase() && styles.subjectChipActive]}
-                    onPress={() => setAddSlotSubjectName(s.name)}
-                  >
-                    <Text style={[styles.subjectChipText, addSlotSubjectName.trim().toLowerCase() === s.name.toLowerCase() && styles.subjectChipTextActive]}>
-                      {s.name}
-                    </Text>
-                  </TouchableOpacity>
-                ))}
-              </ScrollView>
-            )}
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.subjectChips}>
+              {subjects.map((s) => (
+                <TouchableOpacity
+                  key={s.id}
+                  style={[styles.subjectChip, addSlotSubjectId === s.id && styles.subjectChipActive]}
+                  onPress={() => setAddSlotSubjectId(s.id)}
+                >
+                  <Text style={[styles.subjectChipText, addSlotSubjectId === s.id && styles.subjectChipTextActive]}>
+                    {s.name}
+                  </Text>
+                </TouchableOpacity>
+              ))}
+            </ScrollView>
 
             <TouchableOpacity style={styles.addSlotButton} onPress={handleAddSlot}>
               <Text style={styles.addSlotButtonText}>Add Slot</Text>
@@ -547,44 +494,6 @@ const styles = StyleSheet.create({
   contentInner: {
     padding: Spacing.xl,
     paddingBottom: 120,
-  },
-  authUpgradeCard: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: 'rgba(245, 158, 11, 0.1)',
-    borderRadius: BorderRadius.lg,
-    padding: Spacing.lg,
-    borderWidth: 1,
-    borderColor: 'rgba(245, 158, 11, 0.2)',
-    marginBottom: Spacing.lg,
-  },
-  authUpgradeIcon: {
-    marginRight: Spacing.md,
-  },
-  authUpgradeText: {
-    flex: 1,
-  },
-  authUpgradeTitle: {
-    fontSize: Typography.size.base,
-    fontWeight: Typography.weight.bold,
-    color: Colors.amber,
-  },
-  authUpgradeSubtitle: {
-    fontSize: Typography.size.xs,
-    color: Colors.dark.textMuted,
-    marginTop: 2,
-    marginRight: Spacing.sm,
-  },
-  authUpgradeButton: {
-    backgroundColor: Colors.amber,
-    paddingVertical: 8,
-    paddingHorizontal: 16,
-    borderRadius: BorderRadius.md,
-  },
-  authUpgradeButtonText: {
-    fontSize: Typography.size.sm,
-    fontWeight: Typography.weight.bold,
-    color: Colors.dark.bg,
   },
   sectionLabel: {
     fontSize: Typography.size.xs,

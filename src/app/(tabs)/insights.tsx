@@ -14,29 +14,26 @@ import {
 import { useSQLiteContext } from 'expo-sqlite';
 import { useFocusEffect } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
-import { getPreferences } from '@/lib/database/queries';
+import { getPreferences } from '@/database/queries';
 import {
   calculateAggregate,
   calculatePerSubject,
   type AggregateResult,
   type SubjectResult,
-} from '@/lib/database/calculations';
+} from '@/database/calculations';
 import { AttendanceRing } from '@/components/AttendanceRing';
 import { SubjectRow } from '@/components/SubjectRow';
-import { CalendarHeatmap } from '@/components/CalendarHeatmap';
 import { EmptyState } from '@/components/EmptyState';
 import { Logo } from '@/components/Logo';
 import { Colors } from '@/theme/colors';
 import { Typography } from '@/theme/typography';
 import { Spacing, BorderRadius } from '@/theme/spacing';
-import { getHeatmapData, type HeatmapDay } from '@/lib/database/calculations';
 
 export default function InsightsScreen() {
   const db = useSQLiteContext();
   const [mode, setMode] = useState<'aggregate' | 'per_subject'>('aggregate');
   const [aggregateData, setAggregateData] = useState<AggregateResult | null>(null);
   const [subjectData, setSubjectData] = useState<SubjectResult[]>([]);
-  const [heatmapData, setHeatmapData] = useState<HeatmapDay[]>([]);
   const [refreshing, setRefreshing] = useState(false);
   const [hasData, setHasData] = useState(false);
 
@@ -52,10 +49,6 @@ export default function InsightsScreen() {
     // Always fetch per-subject data so we can show it in both modes
     const subjectResults = await calculatePerSubject(db, prefs.semester_start);
     setSubjectData(subjectResults);
-
-    // Fetch heatmap data
-    const heatmap = await getHeatmapData(db, prefs.semester_start);
-    setHeatmapData(heatmap);
 
     if (prefs.calculation_mode === 'aggregate') {
       const result = await calculateAggregate(db, prefs.semester_start);
@@ -166,11 +159,6 @@ export default function InsightsScreen() {
                 <Text style={styles.statValue}>{aggregateData.totalHeld - aggregateData.totalAttended}</Text>
                 <Text style={styles.statLabel}>Missed</Text>
               </View>
-            </View>
-
-            {/* Calendar Heatmap */}
-            <View style={{ marginTop: Spacing.xl }}>
-              <CalendarHeatmap data={heatmapData} />
             </View>
 
             {/* Per-Subject List in Aggregate Mode */}

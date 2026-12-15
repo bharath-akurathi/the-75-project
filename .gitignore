@@ -1,10 +1,5 @@
 # Learn more https://docs.github.com/en/get-started/getting-started-with-git/ignoring-files
 
-# Claude/AI agent config
-.claude/
-.gemini/
-.qodo/
-
 # dependencies
 node_modules/
 
@@ -16,10 +11,6 @@ expo-env.d.ts
 
 temp
 builds
-test
-
-backend/.env
-
 # Native
 .kotlin/
 *.orig.*
@@ -41,8 +32,7 @@ yarn-error.*
 .DS_Store
 *.pem
 
-# local env files — NEVER commit .env (SRS Section 11)
-.env
+# local env files
 .env*.local
 
 # typescript
@@ -53,14 +43,3 @@ example
 # generated native folders
 /ios
 /android
-
-# Python / Backend
-__pycache__/
-*.py[cod]
-*$py.class
-venv/
-.venv/
-env/
-.env/
-
-tt.jpeg=*

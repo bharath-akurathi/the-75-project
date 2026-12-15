@@ -14,28 +14,22 @@ import {
   Alert,
 } from 'react-native';
 import { useRouter } from 'expo-router';
-import { useAuth } from '@/lib/auth/AuthContext';
 import { useSQLiteContext } from 'expo-sqlite';
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
-import { addSubject, addSlot, getAllSubjects, getAllSlots } from '@/lib/database/queries';
+import { addSubject, addSlot, getAllSubjects, getAllSlots } from '@/database/queries';
 import { validateTimetableJson, extractUniqueSubjects } from '@/utils/jsonValidator';
-import { CloneModal } from '@/components/CloneModal';
-import { ImageUploadModal } from '@/components/ImageUploadModal';
 import { JsonPasteModal } from '@/components/JsonPasteModal';
 import { Colors } from '@/theme/colors';
 import { Typography } from '@/theme/typography';
 import { Spacing, BorderRadius } from '@/theme/spacing';
-import type { Subject, TimetableSlotWithSubject } from '@/lib/database/queries';
+import type { Subject, TimetableSlotWithSubject } from '@/database/queries';
 
 const DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
 export default function TimetableScreen() {
   const router = useRouter();
   const db = useSQLiteContext();
-  const { mode } = useAuth();
-  const [showCloneModal, setShowCloneModal] = useState(false);
-  const [showImageModal, setShowImageModal] = useState(false);
   const [showJsonModal, setShowJsonModal] = useState(false);
   const [subjects, setSubjects] = useState<Subject[]>([]);
   const [slots, setSlots] = useState<TimetableSlotWithSubject[]>([]);
@@ -62,7 +56,7 @@ export default function TimetableScreen() {
     try {
       // Extract unique subjects and create them
       const uniqueSubjects = extractUniqueSubjects(result.data);
-      const subjectMap: Record<string, string> = {};
+      const subjectMap: Record<string, number> = {};
 
       for (const { name, isLab } of uniqueSubjects) {
         const id = await addSubject(db, name, isLab ? 'lab' : 'theory');
@@ -78,13 +72,11 @@ export default function TimetableScreen() {
       }
 
       setShowJsonModal(false);
-      setShowCloneModal(false);
       await refreshData();
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       Alert.alert('Success!', `Imported ${uniqueSubjects.length} subjects and ${result.data.slots.length} slots.`);
-    } catch (error: any) {
-      console.error('Import error details:', error);
-      Alert.alert('Import Error', `Failed to import: ${error.message || error}`);
+    } catch (error) {
+      Alert.alert('Import Error', 'Failed to import timetable. Please try again.');
     }
   };
 
@@ -100,16 +92,9 @@ export default function TimetableScreen() {
       return;
     }
 
-    // Uniqueness validation
-    const exists = slots.some(s => s.day_of_week === newDay && s.period_num === periodNum);
-    if (exists) {
-      Alert.alert('Duplicate Period', `Period ${periodNum} already exists on ${newDay}.`);
-      return;
-    }
-
     try {
       // Find or create subject
-      let subjectId: string;
+      let subjectId: number;
       const existing = subjects.find(
         s => s.name.toLowerCase() === newSubject.trim().toLowerCase()
       );
@@ -162,33 +147,13 @@ export default function TimetableScreen() {
 
         {/* Import Options */}
         <View style={styles.optionsRow}>
-          {mode === 'guest' ? (
-            <TouchableOpacity
-              style={styles.optionButton}
-              onPress={() => setShowJsonModal(true)}
-            >
-              <Ionicons name="code-slash-outline" size={22} color={Colors.amber} />
-              <Text style={styles.optionButtonTitle}>Paste JSON</Text>
-              <Text style={styles.optionButtonSub}>Raw Data</Text>
-            </TouchableOpacity>
-          ) : (
-            <TouchableOpacity
-              style={styles.optionButton}
-              onPress={() => setShowImageModal(true)}
-            >
-              <Ionicons name="camera" size={22} color={Colors.amber} />
-              <Text style={styles.optionButtonTitle}>AI Import</Text>
-              <Text style={styles.optionButtonSub}>Scan Image</Text>
-            </TouchableOpacity>
-          )}
-
           <TouchableOpacity
             style={styles.optionButton}
-            onPress={() => setShowCloneModal(true)}
+            onPress={() => setShowJsonModal(true)}
           >
-            <Ionicons name="people-outline" size={22} color={Colors.success} />
-            <Text style={styles.optionButtonTitle}>Clone</Text>
-            <Text style={styles.optionButtonSub}>Share Code</Text>
+            <Ionicons name="sparkles" size={22} color={Colors.amber} />
+            <Text style={styles.optionButtonTitle}>AI Import</Text>
+            <Text style={styles.optionButtonSub}>Paste JSON</Text>
           </TouchableOpacity>
 
           <TouchableOpacity
@@ -197,7 +162,7 @@ export default function TimetableScreen() {
           >
             <Ionicons name="create-outline" size={22} color={Colors.rose} />
             <Text style={styles.optionButtonTitle}>Manual</Text>
-            <Text style={styles.optionButtonSub}>One-by-one</Text>
+            <Text style={styles.optionButtonSub}>Add one-by-one</Text>
           </TouchableOpacity>
         </View>
 
@@ -298,16 +263,6 @@ export default function TimetableScreen() {
       <JsonPasteModal
         visible={showJsonModal}
         onClose={() => setShowJsonModal(false)}
-        onImport={handleJsonImport}
-      />
-      <CloneModal
-        visible={showCloneModal}
-        onClose={() => setShowCloneModal(false)}
-        onImport={handleJsonImport}
-      />
-      <ImageUploadModal
-        visible={showImageModal}
-        onClose={() => setShowImageModal(false)}
         onImport={handleJsonImport}
       />
     </View>

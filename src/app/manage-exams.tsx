@@ -17,7 +17,7 @@ import DateTimePicker from '@react-native-community/datetimepicker';
 import { Colors } from '@/theme/colors';
 import { Typography } from '@/theme/typography';
 import { Spacing, BorderRadius } from '@/theme/spacing';
-import { getExamPeriods, addExamPeriod, deleteExamPeriod, type ExamPeriod } from '@/lib/database/queries';
+import { getExamPeriods, addExamPeriod, deleteExamPeriod, type ExamPeriod } from '@/database/queries';
 import { formatDate, parseDate, formatDateDisplay } from '@/utils/dateHelpers';
 
 export default function ManageExamsScreen() {
@@ -55,7 +55,7 @@ export default function ManageExamsScreen() {
     await loadExams();
   };
 
-  const handleDelete = async (id: string) => {
+  const handleDelete = async (id: number) => {
     await deleteExamPeriod(db, id);
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     await loadExams();
