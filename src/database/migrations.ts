@@ -49,6 +49,24 @@ export async function migrateDatabase(db: SQLiteDatabase): Promise<void> {
     await db.execAsync('PRAGMA user_version = 2;');
   }
 
+  if (currentVersion <= 2) {
+    // V3 to V4 Migration (Dated Manual Adjustments Table)
+    await db.execAsync(`
+      CREATE TABLE IF NOT EXISTS ManualAdjustments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        subject_id INTEGER NOT NULL,
+        date TEXT NOT NULL,
+        held_delta INTEGER NOT NULL,
+        attended_delta INTEGER NOT NULL,
+        action_type TEXT NOT NULL,
+        note TEXT,
+        FOREIGN KEY (subject_id) REFERENCES Subjects(id) ON DELETE CASCADE
+      );
+    `);
+
+    await db.execAsync('PRAGMA user_version = 3;');
+  }
+
   // Seed default preferences row
   await db.execAsync(SEED_PREFERENCES_SQL);
 }

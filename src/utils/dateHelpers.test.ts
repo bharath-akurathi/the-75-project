@@ -1,4 +1,13 @@
-import { formatDate, parseDate, formatDateDisplay, getWeekdaysBetween } from './dateHelpers';
+import {
+  formatDate,
+  parseDate,
+  formatDateDisplay,
+  formatTime,
+  getDayOfWeek,
+  getDatesFromStart,
+  getWeekdaysBetween,
+  isToday,
+} from './dateHelpers';
 
 describe('dateHelpers', () => {
   describe('formatDate', () => {
@@ -52,6 +61,36 @@ describe('dateHelpers', () => {
       expect(counts.Monday).toBe(3); // Drops from 5 to 3
       expect(counts.Tuesday).toBe(2); // Drops from 4 to 2
       expect(counts.Saturday).toBe(3); // Drops from 5 to 3
+    });
+  });
+
+  describe('getDayOfWeek, formatTime, isToday, getDatesFromStart', () => {
+    it('returns exact day of week', () => {
+      expect(getDayOfWeek(new Date(2026, 11, 16))).toBe('Wednesday');
+    });
+
+    it('formats 24-hour times into 12-hour AM/PM labels', () => {
+      expect(formatTime('')).toBe('');
+      expect(formatTime('00:05')).toBe('12:05 AM');
+      expect(formatTime('09:30')).toBe('9:30 AM');
+      expect(formatTime('12:00')).toBe('12:00 PM');
+      expect(formatTime('15:45')).toBe('3:45 PM');
+    });
+
+    it('detects whether a Date matches today', () => {
+      expect(isToday(new Date())).toBe(true);
+      expect(isToday(new Date(2020, 0, 1))).toBe(false);
+    });
+
+    it('builds inclusive date list from start date up to today', () => {
+      expect(getDatesFromStart('')).toEqual([]);
+
+      const yesterday = new Date();
+      yesterday.setDate(yesterday.getDate() - 1);
+      const dates = getDatesFromStart(formatDate(yesterday));
+      expect(dates).toHaveLength(2);
+      expect(formatDate(dates[0])).toBe(formatDate(yesterday));
+      expect(isToday(dates[1])).toBe(true);
     });
   });
 });

@@ -16,7 +16,7 @@ import {
 import { useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useSQLiteContext } from 'expo-sqlite';
-import { Ionicons } from '@expo/vector-icons';
+import Ionicons from '@expo/vector-icons/Ionicons';
 import * as Haptics from 'expo-haptics';
 import { addSubject, addSlot, getAllSubjects, getAllSlots } from '@/database/queries';
 import { validateTimetableJson, extractUniqueSubjects } from '@/utils/jsonValidator';

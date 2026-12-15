@@ -4,6 +4,7 @@
  */
 
 import {
+  MANUAL_ADJUSTMENT_META,
   calculateClassesNeeded,
   calculateSafeBunks,
   type SubjectClassEntry,
@@ -12,11 +13,13 @@ import {
 import type {
   DailyException,
   ExamPeriod,
+  ManualAdjustment,
   PeriodTiming,
   Subject,
   TimetableSlotWithSubject,
   UserPreferences,
 } from '@/database/queries';
+import { getDayOfWeek, parseDate } from '@/utils/dateHelpers';
 
 export interface AttendanceLogCsvRow extends SubjectClassEntry {
   subjectId: number;
@@ -33,6 +36,7 @@ export interface FullAppDataSnapshot {
   slots: TimetableSlotWithSubject[];
   examPeriods: ExamPeriod[];
   exceptions: DailyException[];
+  manualAdjustments?: ManualAdjustment[];
   attendanceLog: AttendanceLogCsvRow[];
 }
 
@@ -204,6 +208,7 @@ function appendAttendanceLogSection(
   );
 
   for (const entry of attendanceLog) {
+    const isManual = entry.source === 'manual';
     lines.push(
       toCsvRow([
         entry.subjectId,
@@ -211,10 +216,60 @@ function appendAttendanceLogSection(
         entry.subjectType ?? subjectTypesById?.get(entry.subjectId) ?? '',
         entry.date,
         entry.dayOfWeek,
-        entry.periodNum,
+        isManual ? 'Manual' : entry.periodNum,
         entry.startTime ?? '',
         entry.endTime ?? '',
-        entry.status,
+        isManual ? (entry.actionLabel ?? entry.status) : entry.status,
+      ])
+    );
+  }
+}
+
+function appendManualAdjustmentsSection(
+  lines: string[],
+  manualAdjustments: ManualAdjustment[],
+  subjects: Subject[]
+): void {
+  const subjectById = new Map(subjects.map((s) => [s.id, s]));
+  const sorted = [...manualAdjustments].sort((a, b) => {
+    if (a.date !== b.date) return b.date.localeCompare(a.date);
+    return b.id - a.id;
+  });
+
+  lines.push(
+    toCsvRow(['## MANUAL ADJUSTMENTS']),
+    toCsvRow([
+      'Adjustment ID',
+      'Subject ID',
+      'Subject',
+      'Type',
+      'Date',
+      'Day of Week',
+      'Action',
+      'Held Delta',
+      'Attended Delta',
+      'Note',
+    ])
+  );
+
+  for (const adj of sorted) {
+    const subject = subjectById.get(adj.subject_id);
+    const parsedDate = parseDate(adj.date);
+    const dayOfWeek = !isNaN(parsedDate.getTime()) ? getDayOfWeek(parsedDate) : '';
+    const actionLabel = MANUAL_ADJUSTMENT_META[adj.action_type]?.description ?? adj.action_type;
+
+    lines.push(
+      toCsvRow([
+        adj.id,
+        adj.subject_id,
+        subject?.name ?? `Subject ${adj.subject_id}`,
+        subject?.type ?? '',
+        adj.date,
+        dayOfWeek,
+        actionLabel,
+        adj.held_delta,
+        adj.attended_delta,
+        adj.note ?? '',
       ])
     );
   }
@@ -226,7 +281,8 @@ function appendAttendanceLogSection(
 export function buildSubjectsSummaryCsv(
   subjects: Subject[],
   stats: SubjectResult[],
-  attendanceLog: AttendanceLogCsvRow[] = []
+  attendanceLog: AttendanceLogCsvRow[] = [],
+  manualAdjustments: ManualAdjustment[] = []
 ): string {
   const lines: string[] = [];
   const subjectTypesById = new Map(subjects.map((s) => [s.id, s.type]));
@@ -234,6 +290,11 @@ export function buildSubjectsSummaryCsv(
   appendSubjectsSummarySection(lines, subjects, stats, true);
   lines.push('');
   appendAttendanceLogSection(lines, attendanceLog, subjectTypesById);
+
+  if (manualAdjustments.length > 0) {
+    lines.push('');
+    appendManualAdjustmentsSection(lines, manualAdjustments, subjects);
+  }
 
   return lines.join('\r\n');
 }
@@ -244,7 +305,8 @@ export function buildSubjectsSummaryCsv(
 export function buildSingleSubjectCsv(
   subject: Subject,
   stat: SubjectResult | undefined,
-  entries: SubjectClassEntry[]
+  entries: SubjectClassEntry[],
+  manualAdjustments: ManualAdjustment[] = []
 ): string {
   const lines: string[] = [];
   const attendanceLog: AttendanceLogCsvRow[] = entries.map((entry) => ({
@@ -257,6 +319,11 @@ export function buildSingleSubjectCsv(
   appendSubjectsSummarySection(lines, [subject], stat ? [stat] : [], false);
   lines.push('');
   appendAttendanceLogSection(lines, attendanceLog);
+
+  if (manualAdjustments.length > 0) {
+    lines.push('');
+    appendManualAdjustmentsSection(lines, manualAdjustments, [subject]);
+  }
 
   return lines.join('\r\n');
 }
@@ -342,6 +409,13 @@ export function buildEntireDataCsv(snapshot: FullAppDataSnapshot): string {
       ])
     );
   }
+
+  lines.push('');
+  appendManualAdjustmentsSection(
+    lines,
+    snapshot.manualAdjustments ?? [],
+    snapshot.subjects
+  );
 
   lines.push('');
   appendAttendanceLogSection(lines, snapshot.attendanceLog, subjectTypesById);

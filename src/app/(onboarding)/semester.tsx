@@ -8,7 +8,7 @@ import { useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useSQLiteContext } from 'expo-sqlite';
 import DateTimePicker from '@react-native-community/datetimepicker';
-import { Ionicons } from '@expo/vector-icons';
+import Ionicons from '@expo/vector-icons/Ionicons';
 import { setSemesterStart, setSemesterEnd } from '@/database/queries';
 import { formatDate, formatDateDisplay } from '@/utils/dateHelpers';
 import { Colors } from '@/theme/colors';

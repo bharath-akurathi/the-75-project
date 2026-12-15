@@ -79,6 +79,57 @@ describe('csvExport', () => {
       expect(lines[8]).toBe('2,"AI, ML Lab",lab,2026-12-15,Tuesday,3,14:00,15:30,attended');
       expect(lines[9]).toBe('1,DBMS,theory,2026-12-14,Monday,1,10:00,11:30,absent');
     });
+
+    it('includes dated manual adjustments in both the attendance log and manual adjustments section', () => {
+      const subjects = [
+        { id: 1, name: 'DBMS', type: 'theory' as const, manual_held_offset: 1, manual_attended_offset: 1 },
+      ];
+      const stats = [
+        {
+          subjectId: 1,
+          subjectName: 'DBMS',
+          held: 5,
+          attended: 4,
+          percentage: 80,
+          safeBunks: 0,
+          classesNeeded: 0,
+        },
+      ];
+      const manualAdjustments = [
+        {
+          id: 7,
+          subject_id: 1,
+          date: '2026-12-12',
+          held_delta: 1,
+          attended_delta: 1,
+          action_type: 'add_held_attended' as const,
+          note: 'Extra session',
+        },
+      ];
+      const attendanceLog = [
+        {
+          subjectId: 1,
+          subjectName: 'DBMS',
+          date: '2026-12-12',
+          dayOfWeek: 'Saturday',
+          periodNum: 0,
+          status: 'attended' as const,
+          source: 'manual' as const,
+          adjustmentId: 7,
+          actionLabel: 'Added Held (Attended)',
+          note: 'Extra session',
+        },
+      ];
+
+      const csv = buildSubjectsSummaryCsv(subjects, stats, attendanceLog, manualAdjustments);
+
+      expect(csv).toContain('1,DBMS,theory,2026-12-12,Saturday,Manual,,,Added Held (Attended)');
+      expect(csv).toContain('## MANUAL ADJUSTMENTS');
+      expect(csv).toContain(
+        'Adjustment ID,Subject ID,Subject,Type,Date,Day of Week,Action,Held Delta,Attended Delta,Note'
+      );
+      expect(csv).toContain('7,1,DBMS,theory,2026-12-12,Saturday,Added Held (Attended),1,1,Extra session');
+    });
   });
 
   describe('buildSingleSubjectCsv', () => {
@@ -125,6 +176,43 @@ describe('csvExport', () => {
       expect(lines[6]).toBe('1,Compiler Design,theory,2026-12-15,Tuesday,2,11:30,13:00,attended');
       expect(lines[7]).toBe('1,Compiler Design,theory,2026-12-14,Monday,1,,,absent');
     });
+
+    it('appends manual adjustments table for a single subject when present', () => {
+      const subject = {
+        id: 1,
+        name: 'Compiler Design',
+        type: 'theory' as const,
+        manual_held_offset: -1,
+        manual_attended_offset: -1,
+      };
+      const entries = [
+        {
+          date: '2026-12-11',
+          dayOfWeek: 'Friday',
+          periodNum: 0,
+          status: 'cancelled' as const,
+          source: 'manual' as const,
+          adjustmentId: 3,
+          actionLabel: 'Removed Held (Was Attended)',
+        },
+      ];
+      const adjustments = [
+        {
+          id: 3,
+          subject_id: 1,
+          date: '2026-12-11',
+          held_delta: -1,
+          attended_delta: -1,
+          action_type: 'remove_held_attended' as const,
+          note: 'Cancelled lecture',
+        },
+      ];
+
+      const csv = buildSingleSubjectCsv(subject, undefined, entries, adjustments);
+
+      expect(csv).toContain('1,Compiler Design,theory,2026-12-11,Friday,Manual,,,Removed Held (Was Attended)');
+      expect(csv).toContain('3,1,Compiler Design,theory,2026-12-11,Friday,Removed Held (Was Attended),-1,-1,Cancelled lecture');
+    });
   });
 
   describe('buildEntireDataCsv', () => {
@@ -167,7 +255,29 @@ describe('csvExport', () => {
         ],
         examPeriods: [{ id: 2, name: 'Midterms', start_date: '2026-10-10', end_date: '2026-10-15' }],
         exceptions: [{ id: 3, date: '2026-12-14', period_num: 1, subject_id: 1, status: 'absent' }],
+        manualAdjustments: [
+          {
+            id: 4,
+            subject_id: 1,
+            date: '2026-12-15',
+            held_delta: 1,
+            attended_delta: 0,
+            action_type: 'add_held_absent',
+            note: 'Extra tutorial',
+          },
+        ],
         attendanceLog: [
+          {
+            date: '2026-12-15',
+            dayOfWeek: 'Tuesday',
+            periodNum: 0,
+            subjectId: 1,
+            subjectName: 'Operating Systems',
+            status: 'absent',
+            source: 'manual',
+            adjustmentId: 4,
+            actionLabel: 'Added Held (Absent)',
+          },
           {
             date: '2026-12-14',
             dayOfWeek: 'Monday',
@@ -195,7 +305,10 @@ describe('csvExport', () => {
       expect(csv).toContain('2,Midterms,2026-10-10,2026-10-15');
       expect(csv).toContain('## DAILY EXCEPTIONS');
       expect(csv).toContain('3,2026-12-14,1,1,Operating Systems,absent');
+      expect(csv).toContain('## MANUAL ADJUSTMENTS');
+      expect(csv).toContain('4,1,Operating Systems,theory,2026-12-15,Tuesday,Added Held (Absent),1,0,Extra tutorial');
       expect(csv).toContain('## CLASS ATTENDANCE LOG');
+      expect(csv).toContain('1,Operating Systems,theory,2026-12-15,Tuesday,Manual,,,Added Held (Absent)');
       expect(csv).toContain('1,Operating Systems,theory,2026-12-14,Monday,1,10:00,11:30,absent');
     });
   });

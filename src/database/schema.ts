@@ -53,6 +53,17 @@ export const CREATE_TABLES_SQL = `
     start_date TEXT NOT NULL,
     end_date TEXT NOT NULL
   );
+
+  CREATE TABLE IF NOT EXISTS ManualAdjustments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    subject_id INTEGER NOT NULL,
+    date TEXT NOT NULL,
+    held_delta INTEGER NOT NULL,
+    attended_delta INTEGER NOT NULL,
+    action_type TEXT NOT NULL,
+    note TEXT,
+    FOREIGN KEY (subject_id) REFERENCES Subjects(id) ON DELETE CASCADE
+  );
 `;
 
 export const SEED_PREFERENCES_SQL = `

@@ -19,6 +19,7 @@ import {
   getAllSubjects,
   getExamPeriods,
   getExceptionsBetween,
+  getManualAdjustments,
   getPreferences,
   type Subject,
 } from '@/database/queries';
@@ -78,7 +79,7 @@ export async function loadFullAppDataSnapshot(
   db: SQLiteDatabase
 ): Promise<FullAppDataSnapshot> {
   const today = formatDate(new Date());
-  const [preferences, subjects, periodTimings, slots, examPeriods, exceptions] =
+  const [preferences, subjects, periodTimings, slots, examPeriods, exceptions, manualAdjustments] =
     await Promise.all([
       getPreferences(db),
       getAllSubjects(db),
@@ -86,14 +87,15 @@ export async function loadFullAppDataSnapshot(
       getAllSlots(db),
       getExamPeriods(db),
       getExceptionsBetween(db, '0000-01-01', '9999-12-31'),
+      getManualAdjustments(db),
     ]);
 
-  const [subjectStats, historyBySubject] = preferences.semester_start
-    ? await Promise.all([
-        calculatePerSubject(db, preferences.semester_start),
-        getSubjectAttendanceHistory(db, preferences.semester_start),
-      ])
-    : [[], {}];
+  const [subjectStats, historyBySubject] = await Promise.all([
+    preferences.semester_start
+      ? calculatePerSubject(db, preferences.semester_start)
+      : Promise.resolve([]),
+    getSubjectAttendanceHistory(db, preferences.semester_start),
+  ]);
 
   const attendanceLog = flattenAttendanceLog(subjects, historyBySubject);
 
@@ -106,6 +108,7 @@ export async function loadFullAppDataSnapshot(
     slots,
     examPeriods,
     exceptions,
+    manualAdjustments,
     attendanceLog,
   };
 }
@@ -162,15 +165,16 @@ export async function exportSubjectsSummaryCsv(
     throw new Error('No subjects found to export.');
   }
 
-  const [stats, historyBySubject] = preferences.semester_start
-    ? await Promise.all([
-        calculatePerSubject(db, preferences.semester_start),
-        getSubjectAttendanceHistory(db, preferences.semester_start),
-      ])
-    : [[], {}];
+  const [stats, historyBySubject, manualAdjustments] = await Promise.all([
+    preferences.semester_start
+      ? calculatePerSubject(db, preferences.semester_start)
+      : Promise.resolve([]),
+    getSubjectAttendanceHistory(db, preferences.semester_start),
+    getManualAdjustments(db),
+  ]);
 
   const attendanceLog = flattenAttendanceLog(subjects, historyBySubject);
-  const csv = buildSubjectsSummaryCsv(subjects, stats, attendanceLog);
+  const csv = buildSubjectsSummaryCsv(subjects, stats, attendanceLog, manualAdjustments);
   return saveAndShareCsv(
     `the75-subjects-${today}.csv`,
     csv,
@@ -196,12 +200,13 @@ export async function exportSingleSubjectCsv(
     throw new Error('Subject not found.');
   }
 
-  const [stats, historyBySubject] = preferences.semester_start
-    ? await Promise.all([
-        calculatePerSubject(db, preferences.semester_start),
-        getSubjectAttendanceHistory(db, preferences.semester_start),
-      ])
-    : [[], {}];
+  const [stats, historyBySubject, manualAdjustments] = await Promise.all([
+    preferences.semester_start
+      ? calculatePerSubject(db, preferences.semester_start)
+      : Promise.resolve([]),
+    getSubjectAttendanceHistory(db, preferences.semester_start),
+    getManualAdjustments(db, subjectId),
+  ]);
 
   const stat = stats.find((s) => s.subjectId === subjectId);
   const entries = historyBySubject[subjectId] ?? [];
@@ -210,7 +215,7 @@ export async function exportSingleSubjectCsv(
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-|-$/g, '') || `subject-${subjectId}`;
 
-  const csv = buildSingleSubjectCsv(subject, stat, entries);
+  const csv = buildSingleSubjectCsv(subject, stat, entries, manualAdjustments);
   return saveAndShareCsv(
     `the75-${safeSlug}-${today}.csv`,
     csv,
@@ -231,6 +236,7 @@ export async function exportEntireDataCsv(
     snapshot.periodTimings.length > 0 ||
     snapshot.examPeriods.length > 0 ||
     snapshot.exceptions.length > 0 ||
+    (snapshot.manualAdjustments?.length ?? 0) > 0 ||
     Boolean(snapshot.preferences.semester_start);
 
   if (!hasAnyData) {

@@ -9,11 +9,17 @@
     },
     "preview": {
       "distribution": "internal",
+      "env": {
+        "EXPO_ROUTER_DISABLE_NATIVE_TABS_MD": "1"
+      },
       "android": {
         "buildType": "apk"
       }
     },
     "production": {
+      "env": {
+        "EXPO_ROUTER_DISABLE_NATIVE_TABS_MD": "1"
+      },
       "android": {
         "buildType": "apk"
       }

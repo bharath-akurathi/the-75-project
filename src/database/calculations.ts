@@ -4,7 +4,14 @@
  */
 
 import type { SQLiteDatabase } from 'expo-sqlite';
-import type { DailyException, TimetableSlotWithSubject, ExamPeriod } from './queries';
+import type {
+  DailyException,
+  ExamPeriod,
+  ManualAdjustment,
+  ManualAdjustmentActionType,
+  TimetableSlotWithSubject,
+} from './queries';
+import { getManualAdjustments } from './queries';
 import { formatDate, getDayOfWeek, getWeekdaysBetween, parseDate } from '@/utils/dateHelpers';
 
 // ============================================================
@@ -69,7 +76,19 @@ export async function calculateAggregate(
   );
 
   if (allSlots.length === 0) {
-    return { totalHeld: 0, totalAttended: 0, percentage: 100, safeBunks: 0, classesNeeded: 0 };
+    const offsets = await db.getFirstAsync<{ h: number; a: number }>(
+      'SELECT SUM(manual_held_offset) as h, SUM(manual_attended_offset) as a FROM Subjects;'
+    );
+    const manualHeld = offsets?.h || 0;
+    const manualAttended = offsets?.a || 0;
+    const percentage = manualHeld > 0 ? (manualAttended / manualHeld) * 100 : 100;
+    return {
+      totalHeld: manualHeld,
+      totalAttended: manualAttended,
+      percentage,
+      safeBunks: calculateSafeBunks(manualAttended, manualHeld),
+      classesNeeded: calculateClassesNeeded(manualAttended, manualHeld),
+    };
   }
 
   // Count slots per day of week
@@ -86,7 +105,7 @@ export async function calculateAggregate(
   }));
 
   // Calculate total held periods from semester start to today
-  const daysBetween = getWeekdaysBetween(new Date(semesterStart), new Date(today), excludeRanges);
+  const daysBetween = getWeekdaysBetween(parseDate(semesterStart), parseDate(today), excludeRanges);
   let totalHeld = 0;
   for (const [day, count] of Object.entries(daysBetween)) {
     totalHeld += (slotsPerDay[day] || 0) * count;
@@ -159,7 +178,7 @@ export async function calculatePerSubject(
   }));
 
   // Day counts
-  const daysBetween = getWeekdaysBetween(new Date(semesterStart), new Date(today), excludeRanges);
+  const daysBetween = getWeekdaysBetween(parseDate(semesterStart), parseDate(today), excludeRanges);
 
   // Get all exceptions
   const exceptions = await db.getAllAsync<DailyException>(
@@ -253,6 +272,45 @@ export async function getTodayStats(
 
 export type ClassAttendanceStatus = 'attended' | 'absent' | 'cancelled';
 
+export interface ManualAdjustmentMeta {
+  status: ClassAttendanceStatus;
+  shortLabel: string;
+  description: string;
+}
+
+export const MANUAL_ADJUSTMENT_META: Record<ManualAdjustmentActionType, ManualAdjustmentMeta> = {
+  add_held_attended: {
+    status: 'attended',
+    shortLabel: 'Extra · Attended',
+    description: 'Added Held (Attended)',
+  },
+  add_held_absent: {
+    status: 'absent',
+    shortLabel: 'Extra · Absent',
+    description: 'Added Held (Absent)',
+  },
+  remove_held_attended: {
+    status: 'cancelled',
+    shortLabel: 'Removed (Was Attended)',
+    description: 'Removed Held (Was Attended)',
+  },
+  remove_held_absent: {
+    status: 'cancelled',
+    shortLabel: 'Removed (Was Absent)',
+    description: 'Removed Held (Was Absent)',
+  },
+  add_attended: {
+    status: 'attended',
+    shortLabel: '+1 Attended',
+    description: 'Added Attended',
+  },
+  remove_attended: {
+    status: 'absent',
+    shortLabel: '-1 Attended',
+    description: 'Removed Attended',
+  },
+};
+
 export interface SubjectClassEntry {
   date: string;
   dayOfWeek: string;
@@ -260,6 +318,13 @@ export interface SubjectClassEntry {
   startTime?: string;
   endTime?: string;
   status: ClassAttendanceStatus;
+  source?: 'scheduled' | 'manual';
+  adjustmentId?: number;
+  heldDelta?: number;
+  attendedDelta?: number;
+  actionType?: ManualAdjustmentActionType;
+  actionLabel?: string;
+  note?: string | null;
 }
 
 export interface ScheduleSlotInput {
@@ -273,97 +338,137 @@ export interface ScheduleSlotInput {
 const MAX_HISTORY_DAYS = 1000;
 
 /**
- * Builds day-by-day class attendance entries per subject from semesterStart up to todayStr,
- * excluding Sundays and exam periods, ordered newest date first and ascending periodNum.
+ * Builds day-by-day class attendance entries per subject from semesterStart up to todayStr
+ * (excluding Sundays and exam periods), merged with any dated manual adjustments.
  */
 export function buildSubjectAttendanceHistory(
   semesterStart: string,
   slots: ScheduleSlotInput[],
   exceptions: DailyException[],
   examPeriods: ExamPeriod[],
-  todayStr: string = formatDate(new Date())
+  todayStr: string = formatDate(new Date()),
+  manualAdjustments: ManualAdjustment[] = []
 ): Record<number, SubjectClassEntry[]> {
-  if (!semesterStart || slots.length === 0) return {};
-
-  const start = parseDate(semesterStart);
-  const end = parseDate(todayStr);
-  if (isNaN(start.getTime()) || isNaN(end.getTime())) return {};
-
-  start.setHours(0, 0, 0, 0);
-  end.setHours(0, 0, 0, 0);
-  if (start > end) return {};
-
-  const slotsByDay: Record<string, ScheduleSlotInput[]> = {};
-  for (const slot of slots) {
-    if (!slotsByDay[slot.day_of_week]) slotsByDay[slot.day_of_week] = [];
-    slotsByDay[slot.day_of_week].push(slot);
-  }
-  for (const daySlots of Object.values(slotsByDay)) {
-    daySlots.sort((a, b) => a.period_num - b.period_num);
-  }
-
-  const exceptionMap = new Map<string, DailyException['status']>();
-  for (const ex of exceptions) {
-    exceptionMap.set(`${ex.date}|${ex.period_num}|${ex.subject_id}`, ex.status);
-  }
-
-  const normalizedExams = examPeriods.map((ep) => {
-    const s = parseDate(ep.start_date);
-    s.setHours(0, 0, 0, 0);
-    const e = parseDate(ep.end_date);
-    e.setHours(0, 0, 0, 0);
-    return { start: s, end: e };
-  });
-
   const historyBySubject: Record<number, SubjectClassEntry[]> = {};
-  const current = new Date(end);
-  let steps = 0;
 
-  while (current >= start && steps < MAX_HISTORY_DAYS) {
-    steps++;
-    const dayOfWeek = getDayOfWeek(current);
-    const isExamDay = normalizedExams.some(
-      (ex) => current >= ex.start && current <= ex.end
-    );
+  if (semesterStart && slots.length > 0) {
+    const start = parseDate(semesterStart);
+    const end = parseDate(todayStr);
+    if (!isNaN(start.getTime()) && !isNaN(end.getTime())) {
+      start.setHours(0, 0, 0, 0);
+      end.setHours(0, 0, 0, 0);
 
-    if (dayOfWeek !== 'Sunday' && !isExamDay) {
-      const daySlots = slotsByDay[dayOfWeek];
-      if (daySlots && daySlots.length > 0) {
-        const dateStr = formatDate(current);
-        for (const slot of daySlots) {
-          const exStatus = exceptionMap.get(`${dateStr}|${slot.period_num}|${slot.subject_id}`);
-          const status: ClassAttendanceStatus = exStatus ?? 'attended';
-          if (!historyBySubject[slot.subject_id]) {
-            historyBySubject[slot.subject_id] = [];
+      if (start <= end) {
+        const slotsByDay: Record<string, ScheduleSlotInput[]> = {};
+        for (const slot of slots) {
+          if (!slotsByDay[slot.day_of_week]) slotsByDay[slot.day_of_week] = [];
+          slotsByDay[slot.day_of_week].push(slot);
+        }
+        for (const daySlots of Object.values(slotsByDay)) {
+          daySlots.sort((a, b) => a.period_num - b.period_num);
+        }
+
+        const exceptionMap = new Map<string, DailyException['status']>();
+        for (const ex of exceptions) {
+          exceptionMap.set(`${ex.date}|${ex.period_num}|${ex.subject_id}`, ex.status);
+        }
+
+        const normalizedExams = examPeriods.map((ep) => {
+          const s = parseDate(ep.start_date);
+          s.setHours(0, 0, 0, 0);
+          const e = parseDate(ep.end_date);
+          e.setHours(0, 0, 0, 0);
+          return { start: s, end: e };
+        });
+
+        const current = new Date(end);
+        let steps = 0;
+
+        while (current >= start && steps < MAX_HISTORY_DAYS) {
+          steps++;
+          const dayOfWeek = getDayOfWeek(current);
+          const isExamDay = normalizedExams.some(
+            (ex) => current >= ex.start && current <= ex.end
+          );
+
+          if (dayOfWeek !== 'Sunday' && !isExamDay) {
+            const daySlots = slotsByDay[dayOfWeek];
+            if (daySlots && daySlots.length > 0) {
+              const dateStr = formatDate(current);
+              for (const slot of daySlots) {
+                const exStatus = exceptionMap.get(`${dateStr}|${slot.period_num}|${slot.subject_id}`);
+                const status: ClassAttendanceStatus = exStatus ?? 'attended';
+                if (!historyBySubject[slot.subject_id]) {
+                  historyBySubject[slot.subject_id] = [];
+                }
+                historyBySubject[slot.subject_id].push({
+                  date: dateStr,
+                  dayOfWeek,
+                  periodNum: slot.period_num,
+                  startTime: slot.start_time,
+                  endTime: slot.end_time,
+                  status,
+                });
+              }
+            }
           }
-          historyBySubject[slot.subject_id].push({
-            date: dateStr,
-            dayOfWeek,
-            periodNum: slot.period_num,
-            startTime: slot.start_time,
-            endTime: slot.end_time,
-            status,
-          });
+
+          current.setDate(current.getDate() - 1);
         }
       }
     }
+  }
 
-    current.setDate(current.getDate() - 1);
+  for (const adj of manualAdjustments) {
+    const adjDate = parseDate(adj.date);
+    if (isNaN(adjDate.getTime())) continue;
+    const meta = MANUAL_ADJUSTMENT_META[adj.action_type];
+    if (!historyBySubject[adj.subject_id]) {
+      historyBySubject[adj.subject_id] = [];
+    }
+    historyBySubject[adj.subject_id].push({
+      date: adj.date,
+      dayOfWeek: getDayOfWeek(adjDate),
+      periodNum: 0,
+      status: meta.status,
+      source: 'manual',
+      adjustmentId: adj.id,
+      heldDelta: adj.held_delta,
+      attendedDelta: adj.attended_delta,
+      actionType: adj.action_type,
+      actionLabel: meta.description,
+      note: adj.note,
+    });
+  }
+
+  for (const entries of Object.values(historyBySubject)) {
+    entries.sort((a, b) => {
+      if (a.date !== b.date) return b.date.localeCompare(a.date);
+      const aManual = a.source === 'manual';
+      const bManual = b.source === 'manual';
+      if (aManual !== bManual) return aManual ? 1 : -1;
+      if (aManual && bManual) return (b.adjustmentId ?? 0) - (a.adjustmentId ?? 0);
+      return a.periodNum - b.periodNum;
+    });
   }
 
   return historyBySubject;
 }
 
 /**
- * Fetches scheduled slots, exam periods, and exceptions to build per-subject class logs.
+ * Fetches scheduled slots, exam periods, exceptions, and manual adjustments for per-subject class logs.
  */
 export async function getSubjectAttendanceHistory(
   db: SQLiteDatabase,
   semesterStart: string
 ): Promise<Record<number, SubjectClassEntry[]>> {
-  if (!semesterStart) return {};
-
   const today = formatDate(new Date());
+  const manualAdjustments = await getManualAdjustments(db);
+
+  if (!semesterStart) {
+    return buildSubjectAttendanceHistory('', [], [], [], today, manualAdjustments);
+  }
+
   const [slots, examPeriods, exceptions] = await Promise.all([
     db.getAllAsync<ScheduleSlotInput>(
       `SELECT ts.subject_id, ts.day_of_week, ts.period_num, pt.start_time, pt.end_time
@@ -378,5 +483,12 @@ export async function getSubjectAttendanceHistory(
     ),
   ]);
 
-  return buildSubjectAttendanceHistory(semesterStart, slots, exceptions, examPeriods, today);
+  return buildSubjectAttendanceHistory(
+    semesterStart,
+    slots,
+    exceptions,
+    examPeriods,
+    today,
+    manualAdjustments
+  );
 }
