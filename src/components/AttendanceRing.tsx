@@ -1,18 +1,21 @@
 /**
  * The 75 Project — Attendance Ring Component
- * Circular progress indicator for attendance percentage
+ * Smooth animated SVG circular progress indicator with 75% threshold marker
  */
 
 import React, { useEffect } from 'react';
 import { View, Text, StyleSheet } from 'react-native';
 import Animated, {
-  useSharedValue,
-  useAnimatedProps,
-  withTiming,
   Easing,
+  useAnimatedProps,
+  useSharedValue,
+  withTiming,
 } from 'react-native-reanimated';
+import Svg, { Circle, Line } from 'react-native-svg';
 import { Colors } from '@/theme/colors';
 import { Typography } from '@/theme/typography';
+
+const AnimatedCircle = Animated.createAnimatedComponent(Circle);
 
 interface AttendanceRingProps {
   percentage: number;
@@ -22,6 +25,9 @@ interface AttendanceRingProps {
   sublabel?: string;
 }
 
+/**
+ * Renders a circular attendance percentage gauge with a 75% threshold marker.
+ */
 export function AttendanceRing({
   percentage,
   size = 180,
@@ -38,48 +44,69 @@ export function AttendanceRing({
   const displayPercentage = Math.min(100, Math.max(0, percentage));
   const color = getColor();
 
-  // Ring dimensions
+  const center = size / 2;
   const radius = (size - strokeWidth) / 2;
   const circumference = 2 * Math.PI * radius;
-  const fillPercentage = (displayPercentage / 100) * circumference;
-  const dashOffset = circumference - fillPercentage;
+
+  const progress = useSharedValue(displayPercentage / 100);
+
+  useEffect(() => {
+    progress.value = withTiming(displayPercentage / 100, {
+      duration: 550,
+      easing: Easing.out(Easing.cubic),
+    });
+  }, [displayPercentage, progress]);
+
+  const animatedProps = useAnimatedProps(() => ({
+    strokeDashoffset: circumference * (1 - progress.value),
+  }));
+
+  // Radial tick mark at 75% (starting from top -90deg -> 180deg = 9 o'clock)
+  const thresholdAngleRad = ((0.75 * 360 - 90) * Math.PI) / 180;
+  const tickInnerR = radius - strokeWidth * 0.55;
+  const tickOuterR = radius + strokeWidth * 0.55;
+  const x1 = center + tickInnerR * Math.cos(thresholdAngleRad);
+  const y1 = center + tickInnerR * Math.sin(thresholdAngleRad);
+  const x2 = center + tickOuterR * Math.cos(thresholdAngleRad);
+  const y2 = center + tickOuterR * Math.sin(thresholdAngleRad);
 
   return (
     <View style={[styles.container, { width: size, height: size }]}>
-      {/* Background ring */}
-      <View
-        style={[
-          styles.ring,
-          {
-            width: size,
-            height: size,
-            borderRadius: size / 2,
-            borderWidth: strokeWidth,
-            borderColor: Colors.dark.border,
-          },
-        ]}
-      />
+      <Svg width={size} height={size}>
+        <Circle
+          cx={center}
+          cy={center}
+          r={radius}
+          stroke={Colors.dark.border}
+          strokeWidth={strokeWidth}
+          fill="none"
+        />
+        <AnimatedCircle
+          cx={center}
+          cy={center}
+          r={radius}
+          stroke={color}
+          strokeWidth={strokeWidth}
+          strokeDasharray={`${circumference} ${circumference}`}
+          animatedProps={animatedProps}
+          strokeLinecap="round"
+          fill="none"
+          originX={center}
+          originY={center}
+          rotation="-90"
+        />
+        <Line
+          x1={x1}
+          y1={y1}
+          x2={x2}
+          y2={y2}
+          stroke={Colors.dark.text}
+          strokeWidth={2}
+          strokeLinecap="round"
+        />
+      </Svg>
 
-      {/* Foreground ring (simplified - using a partial border) */}
-      <View
-        style={[
-          styles.ring,
-          {
-            width: size,
-            height: size,
-            borderRadius: size / 2,
-            borderWidth: strokeWidth,
-            borderColor: color,
-            borderRightColor: displayPercentage < 25 ? 'transparent' : color,
-            borderBottomColor: displayPercentage < 50 ? 'transparent' : color,
-            borderLeftColor: displayPercentage < 75 ? 'transparent' : color,
-            transform: [{ rotate: '-90deg' }],
-          },
-        ]}
-      />
-
-      {/* Center content */}
-      <View style={styles.centerContent}>
+      <View style={[StyleSheet.absoluteFill, styles.centerContent]}>
         <Text style={[styles.percentageText, { color }]}>
           {Math.round(percentage)}%
         </Text>
@@ -94,9 +121,6 @@ const styles = StyleSheet.create({
   container: {
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  ring: {
-    position: 'absolute',
   },
   centerContent: {
     alignItems: 'center',

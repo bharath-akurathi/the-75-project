@@ -3,7 +3,7 @@
  * Daily attendance marking with date selector for past dates
  */
 
-import React, { useState, useCallback, useEffect } from 'react';
+import React, { useState, useCallback, useRef } from 'react';
 import {
   View,
   Text,
@@ -12,6 +12,7 @@ import {
   StyleSheet,
   RefreshControl,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useSQLiteContext } from 'expo-sqlite';
 import { useFocusEffect } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
@@ -28,6 +29,9 @@ import { Spacing, BorderRadius } from '@/theme/spacing';
 
 export default function TodayScreen() {
   const db = useSQLiteContext();
+  const insets = useSafeAreaInsets();
+  const dateScrollerRef = useRef<ScrollView>(null);
+  const didInitialScrollRef = useRef(false);
   const [selectedDate, setSelectedDate] = useState(new Date());
   const [slots, setSlots] = useState<TimetableSlotWithSubject[]>([]);
   const [exceptions, setExceptions] = useState<DailyException[]>([]);
@@ -38,6 +42,8 @@ export default function TodayScreen() {
   const dayOfWeek = getDayOfWeek(selectedDate);
   const dateStr = formatDate(selectedDate);
   const isSunday = dayOfWeek === 'Sunday';
+  const isViewingToday = isToday(selectedDate);
+  const dates = getDatesFromStart(prefs?.semester_start || formatDate(new Date()));
 
   const isExamMode = examPeriods.some(ep => dateStr >= ep.start_date && dateStr <= ep.end_date);
 
@@ -91,10 +97,10 @@ export default function TodayScreen() {
     await loadData();
   };
 
-  const handleDelete = async (slot: TimetableSlotWithSubject) => {
-    // Mark as cancelled
-    await setException(db, dateStr, slot.period_num, slot.subject_id, 'cancelled');
-    await loadData();
+  const handleJumpToToday = () => {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    setSelectedDate(new Date());
+    dateScrollerRef.current?.scrollToEnd({ animated: true });
   };
 
   // Stats
@@ -106,20 +112,35 @@ export default function TodayScreen() {
   return (
     <View style={styles.container}>
       {/* Header */}
-      <View style={styles.header}>
+      <View style={[styles.header, { paddingTop: Math.max(insets.top, 20) + Spacing.sm }]}>
         <View style={styles.headerTop}>
-          <Logo size={32} />
-          <Text style={styles.headerTitle}>The 75 Project</Text>
+          <View style={styles.brandRow}>
+            <Logo size={32} />
+            <Text style={styles.headerTitle}>The 75 Project</Text>
+          </View>
+          {!isViewingToday && (
+            <TouchableOpacity style={styles.jumpTodayButton} onPress={handleJumpToToday}>
+              <Ionicons name="today-outline" size={14} color={Colors.amber} />
+              <Text style={styles.jumpTodayText}>Today</Text>
+            </TouchableOpacity>
+          )}
         </View>
 
         {/* Date Selector */}
         <ScrollView
+          ref={dateScrollerRef}
           horizontal
           showsHorizontalScrollIndicator={false}
           style={styles.dateScroller}
           contentContainerStyle={styles.dateScrollerContent}
+          onContentSizeChange={() => {
+            if (!didInitialScrollRef.current && dates.length > 0) {
+              didInitialScrollRef.current = true;
+              dateScrollerRef.current?.scrollToEnd({ animated: false });
+            }
+          }}
         >
-          {getDatesFromStart(prefs?.semester_start || formatDate(new Date())).map((date, index) => {
+          {dates.map((date, index) => {
             const isSelected = formatDate(date) === formatDate(selectedDate);
             const isTodayDate = isToday(date);
             const dayStr = getDayOfWeek(date);
@@ -220,7 +241,6 @@ export default function TodayScreen() {
               endTime={slot.end_time}
               status={getStatus(slot)}
               onStatusChange={(status) => handleStatusChange(slot, status)}
-              onDelete={() => handleDelete(slot)}
             />
           ))
         )}
@@ -240,7 +260,6 @@ const styles = StyleSheet.create({
     paddingVertical: Spacing['4xl'],
   },
   header: {
-    paddingTop: 60,
     paddingBottom: Spacing.base,
     backgroundColor: Colors.dark.bgElevated,
     borderBottomWidth: 1,
@@ -249,9 +268,30 @@ const styles = StyleSheet.create({
   headerTop: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: Spacing.md,
+    justifyContent: 'space-between',
     paddingHorizontal: Spacing.xl,
     marginBottom: Spacing.base,
+  },
+  brandRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.md,
+  },
+  jumpTodayButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingVertical: 5,
+    paddingHorizontal: Spacing.md,
+    borderRadius: BorderRadius.full,
+    backgroundColor: Colors.warningBg,
+    borderWidth: 1,
+    borderColor: 'rgba(245, 158, 11, 0.35)',
+  },
+  jumpTodayText: {
+    fontSize: Typography.size.xs,
+    fontWeight: Typography.weight.semibold,
+    color: Colors.amber,
   },
   headerTitle: {
     fontSize: Typography.size.lg,

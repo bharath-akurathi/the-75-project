@@ -10,11 +10,14 @@ import {
   ScrollView,
   StyleSheet,
   RefreshControl,
+  TouchableOpacity,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useSQLiteContext } from 'expo-sqlite';
-import { useFocusEffect } from 'expo-router';
+import { useFocusEffect, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
-import { getPreferences } from '@/database/queries';
+import * as Haptics from 'expo-haptics';
+import { getPreferences, setCalculationMode } from '@/database/queries';
 import {
   calculateAggregate,
   calculatePerSubject,
@@ -31,6 +34,8 @@ import { Spacing, BorderRadius } from '@/theme/spacing';
 
 export default function InsightsScreen() {
   const db = useSQLiteContext();
+  const router = useRouter();
+  const insets = useSafeAreaInsets();
   const [mode, setMode] = useState<'aggregate' | 'per_subject'>('aggregate');
   const [aggregateData, setAggregateData] = useState<AggregateResult | null>(null);
   const [subjectData, setSubjectData] = useState<SubjectResult[]>([]);
@@ -71,6 +76,17 @@ export default function InsightsScreen() {
     setRefreshing(false);
   };
 
+  const handleSwitchMode = async (nextMode: 'aggregate' | 'per_subject') => {
+    if (nextMode === mode) return;
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    await setCalculationMode(db, nextMode);
+    await loadData();
+  };
+
+  const handleOpenSubject = (subjectId: number) => {
+    router.push({ pathname: '/manage-subjects', params: { subjectId: String(subjectId) } });
+  };
+
   const getBunkMeterColor = (safeBunks: number) => {
     if (safeBunks >= 5) return Colors.success;
     if (safeBunks >= 1) return Colors.amber;
@@ -80,14 +96,34 @@ export default function InsightsScreen() {
   return (
     <View style={styles.container}>
       {/* Header */}
-      <View style={styles.header}>
-        <View style={styles.headerRow}>
-          <Logo size={28} />
-          <Text style={styles.headerTitle}>Insights</Text>
+      <View style={[styles.header, { paddingTop: Math.max(insets.top, 20) + Spacing.sm }]}>
+        <View style={styles.headerTopRow}>
+          <View style={styles.headerRow}>
+            <Logo size={28} />
+            <Text style={styles.headerTitle}>Insights</Text>
+          </View>
+          <View style={styles.modeToggleGroup}>
+            {(
+              [
+                { key: 'aggregate', label: 'Aggregate' },
+                { key: 'per_subject', label: 'Per-Subject' },
+              ] as const
+            ).map((option) => {
+              const active = mode === option.key;
+              return (
+                <TouchableOpacity
+                  key={option.key}
+                  style={[styles.modeToggleChip, active && styles.modeToggleChipActive]}
+                  onPress={() => handleSwitchMode(option.key)}
+                >
+                  <Text style={[styles.modeToggleText, active && styles.modeToggleTextActive]}>
+                    {option.label}
+                  </Text>
+                </TouchableOpacity>
+              );
+            })}
+          </View>
         </View>
-        <Text style={styles.modeLabel}>
-          {mode === 'aggregate' ? 'Aggregate Mode' : 'Per-Subject Mode'}
-        </Text>
       </View>
 
       <ScrollView
@@ -177,6 +213,7 @@ export default function InsightsScreen() {
                   classesNeeded={subject.classesNeeded}
                   held={subject.held}
                   attended={subject.attended}
+                  onPress={() => handleOpenSubject(subject.subjectId)}
                 />
               ))}
             </View>
@@ -198,6 +235,7 @@ export default function InsightsScreen() {
                 classesNeeded={subject.classesNeeded}
                 held={subject.held}
                 attended={subject.attended}
+                onPress={() => handleOpenSubject(subject.subjectId)}
               />
             ))}
           </>
@@ -213,28 +251,52 @@ const styles = StyleSheet.create({
     backgroundColor: Colors.dark.bg,
   },
   header: {
-    paddingTop: 60,
     paddingBottom: Spacing.base,
     paddingHorizontal: Spacing.xl,
     backgroundColor: Colors.dark.bgElevated,
     borderBottomWidth: 1,
     borderBottomColor: Colors.dark.border,
   },
+  headerTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: Spacing.sm,
+  },
   headerRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: Spacing.md,
-    marginBottom: 4,
   },
   headerTitle: {
     fontSize: Typography.size.lg,
     fontWeight: Typography.weight.bold,
     color: Colors.dark.text,
   },
-  modeLabel: {
+  modeToggleGroup: {
+    flexDirection: 'row',
+    backgroundColor: Colors.dark.bgCard,
+    borderRadius: BorderRadius.md,
+    padding: 3,
+    borderWidth: 1,
+    borderColor: Colors.dark.border,
+  },
+  modeToggleChip: {
+    paddingVertical: 5,
+    paddingHorizontal: Spacing.sm + 2,
+    borderRadius: BorderRadius.sm,
+  },
+  modeToggleChipActive: {
+    backgroundColor: Colors.rose,
+  },
+  modeToggleText: {
     fontSize: Typography.size.xs,
-    color: Colors.dark.textMuted,
-    letterSpacing: Typography.letterSpacing.wide,
+    fontWeight: Typography.weight.medium,
+    color: Colors.dark.textSecondary,
+  },
+  modeToggleTextActive: {
+    color: '#fff',
+    fontWeight: Typography.weight.semibold,
   },
   content: {
     flex: 1,

@@ -4,7 +4,7 @@
  */
 
 import React from 'react';
-import { View, Text, StyleSheet } from 'react-native';
+import { View, Text, StyleSheet, TouchableOpacity } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { Colors } from '@/theme/colors';
 import { Typography } from '@/theme/typography';
@@ -17,8 +17,12 @@ interface SubjectRowProps {
   classesNeeded: number;
   held: number;
   attended: number;
+  onPress?: () => void;
 }
 
+/**
+ * Displays a subject's attendance bar, percentage, and safe-skip / recovery count.
+ */
 export function SubjectRow({
   subjectName,
   percentage,
@@ -26,6 +30,7 @@ export function SubjectRow({
   classesNeeded,
   held,
   attended,
+  onPress,
 }: SubjectRowProps) {
   const getColor = () => {
     if (percentage >= 85) return Colors.success;
@@ -38,12 +43,15 @@ export function SubjectRow({
   const isInDanger = percentage < 75;
   const isSafe = safeBunks > 0;
 
-  return (
-    <View style={styles.container}>
+  const content = (
+    <>
       <View style={styles.header}>
         <Text style={styles.subjectName} numberOfLines={1}>{subjectName}</Text>
         <View style={styles.percentageContainer}>
           <Text style={[styles.percentage, { color }]}>{Math.round(percentage)}%</Text>
+          {onPress && (
+            <Ionicons name="chevron-forward" size={16} color={Colors.dark.textMuted} />
+          )}
         </View>
       </View>
 
@@ -82,8 +90,18 @@ export function SubjectRow({
           )}
         </View>
       </View>
-    </View>
+    </>
   );
+
+  if (onPress) {
+    return (
+      <TouchableOpacity style={styles.container} onPress={onPress} activeOpacity={0.75}>
+        {content}
+      </TouchableOpacity>
+    );
+  }
+
+  return <View style={styles.container}>{content}</View>;
 }
 
 const styles = StyleSheet.create({
@@ -111,6 +129,7 @@ const styles = StyleSheet.create({
   percentageContainer: {
     flexDirection: 'row',
     alignItems: 'center',
+    gap: 4,
   },
   percentage: {
     fontSize: Typography.size.lg,

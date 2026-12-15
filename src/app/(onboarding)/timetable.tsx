@@ -14,6 +14,7 @@ import {
   Alert,
 } from 'react-native';
 import { useRouter } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useSQLiteContext } from 'expo-sqlite';
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
@@ -29,6 +30,7 @@ const DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'
 
 export default function TimetableScreen() {
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const db = useSQLiteContext();
   const [showJsonModal, setShowJsonModal] = useState(false);
   const [subjects, setSubjects] = useState<Subject[]>([]);
@@ -137,7 +139,7 @@ export default function TimetableScreen() {
   }
 
   return (
-    <View style={styles.container}>
+    <View style={[styles.container, { paddingTop: Math.max(insets.top, 20) + Spacing['2xl'] }]}>
       <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
         <Text style={styles.stepLabel}>STEP 4 OF 4</Text>
         <Text style={styles.title}>Your Timetable</Text>
@@ -248,7 +250,7 @@ export default function TimetableScreen() {
         )}
       </ScrollView>
 
-      <View style={styles.footer}>
+      <View style={[styles.footer, { paddingBottom: Math.max(insets.bottom, Spacing.xl) + Spacing.lg }]}>
         <TouchableOpacity style={styles.backButton} onPress={() => router.back()}>
           <Ionicons name="arrow-back" size={20} color={Colors.dark.textSecondary} />
           <Text style={styles.backText}>Back</Text>
@@ -273,7 +275,6 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: Colors.dark.bg,
-    paddingTop: 70,
   },
   scroll: {
     flex: 1,

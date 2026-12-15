@@ -1,4 +1,4 @@
-import React, { useState, useCallback } from 'react';
+import React, { useState, useCallback, useEffect } from 'react';
 import {
   View,
   Text,
@@ -6,9 +6,11 @@ import {
   TouchableOpacity,
   ScrollView,
   TextInput,
+  Alert,
 } from 'react-native';
 import { useSQLiteContext } from 'expo-sqlite';
-import { useRouter, useFocusEffect } from 'expo-router';
+import { useRouter, useFocusEffect, useLocalSearchParams } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import { Colors } from '@/theme/colors';
@@ -23,6 +25,7 @@ import {
   type SubjectResult,
 } from '@/database/calculations';
 import { formatDateDisplay, formatTime, parseDate } from '@/utils/dateHelpers';
+import { runCsvExportWithFeedback } from '@/utils/exportService';
 
 type HistoryFilter = 'all' | 'attended' | 'absent';
 
@@ -63,8 +66,10 @@ interface SubjectHistorySectionProps {
   manualAttendedOffset: number;
   filter: HistoryFilter;
   showAll: boolean;
+  isExporting: boolean;
   onFilterChange: (filter: HistoryFilter) => void;
   onToggleShowAll: () => void;
+  onExportSubject: () => void;
 }
 
 /**
@@ -77,8 +82,10 @@ function SubjectHistorySection({
   manualAttendedOffset,
   filter,
   showAll,
+  isExporting,
   onFilterChange,
   onToggleShowAll,
+  onExportSubject,
 }: SubjectHistorySectionProps) {
   if (!hasSemesterStart) {
     return (
@@ -111,27 +118,38 @@ function SubjectHistorySection({
         </Text>
       ) : (
         <>
-          <View style={styles.filterRow}>
-            {(
-              [
-                { key: 'all', label: `All (${entries.length})` },
-                { key: 'attended', label: `Attended (${attendedCount})` },
-                { key: 'absent', label: `Absent (${absentCount})` },
-              ] as const
-            ).map((tab) => {
-              const active = filter === tab.key;
-              return (
-                <TouchableOpacity
-                  key={tab.key}
-                  style={[styles.filterChip, active && styles.filterChipActive]}
-                  onPress={() => onFilterChange(tab.key)}
-                >
-                  <Text style={[styles.filterChipText, active && styles.filterChipTextActive]}>
-                    {tab.label}
-                  </Text>
-                </TouchableOpacity>
-              );
-            })}
+          <View style={styles.filterHeaderRow}>
+            <View style={styles.filterRow}>
+              {(
+                [
+                  { key: 'all', label: `All (${entries.length})` },
+                  { key: 'attended', label: `Attended (${attendedCount})` },
+                  { key: 'absent', label: `Absent (${absentCount})` },
+                ] as const
+              ).map((tab) => {
+                const active = filter === tab.key;
+                return (
+                  <TouchableOpacity
+                    key={tab.key}
+                    style={[styles.filterChip, active && styles.filterChipActive]}
+                    onPress={() => onFilterChange(tab.key)}
+                  >
+                    <Text style={[styles.filterChipText, active && styles.filterChipTextActive]}>
+                      {tab.label}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </View>
+            <TouchableOpacity
+              style={styles.subjectExportChip}
+              onPress={onExportSubject}
+              disabled={isExporting}
+              hitSlop={6}
+            >
+              <Ionicons name="share-outline" size={13} color={Colors.amber} />
+              <Text style={styles.subjectExportText}>CSV</Text>
+            </TouchableOpacity>
           </View>
 
           {filtered.length === 0 ? (
@@ -185,6 +203,8 @@ function SubjectHistorySection({
 
 export default function ManageSubjectsScreen() {
   const router = useRouter();
+  const insets = useSafeAreaInsets();
+  const { subjectId } = useLocalSearchParams<{ subjectId?: string }>();
   const db = useSQLiteContext();
   const [subjects, setSubjects] = useState<Subject[]>([]);
   const [subjectStats, setSubjectStats] = useState<SubjectResult[]>([]);
@@ -194,9 +214,20 @@ export default function ManageSubjectsScreen() {
   const [historyFilter, setHistoryFilter] = useState<HistoryFilter>('all');
   const [showAllHistory, setShowAllHistory] = useState(false);
 
+  useEffect(() => {
+    if (!subjectId) return;
+    const parsedId = Number(subjectId);
+    if (Number.isFinite(parsedId) && parsedId > 0) {
+      setExpandedSubjectId(parsedId);
+      setHistoryFilter('all');
+      setShowAllHistory(false);
+    }
+  }, [subjectId]);
+
   const [newSubjectName, setNewSubjectName] = useState('');
   const [editingSubjectId, setEditingSubjectId] = useState<number | null>(null);
   const [editingSubjectName, setEditingSubjectName] = useState('');
+  const [isExporting, setIsExporting] = useState(false);
 
   const loadSubjects = useCallback(async () => {
     const [data, prefs] = await Promise.all([getAllSubjects(db), getPreferences(db)]);
@@ -238,11 +269,23 @@ export default function ManageSubjectsScreen() {
     await loadSubjects();
   };
 
-  const handleDeleteSubject = async (id: number, name: string) => {
-    // In a real app we might show an alert here.
-    await deleteSubject(db, id);
-    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-    await loadSubjects();
+  const handleDeleteSubject = (id: number, name: string) => {
+    Alert.alert(
+      'Delete Subject',
+      `Remove "${name}" and all of its attendance records and timetable slots?`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete',
+          style: 'destructive',
+          onPress: async () => {
+            await deleteSubject(db, id);
+            Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+            await loadSubjects();
+          },
+        },
+      ]
+    );
   };
 
   const handleManualOffset = async (subjectId: number, heldChange: number, attendedChange: number) => {
@@ -277,17 +320,44 @@ export default function ManageSubjectsScreen() {
     await loadSubjects();
   };
 
+  const handleExportCsv = async (kind: 'subjects' | 'subject', subjectId?: number) => {
+    if (isExporting) return;
+    setIsExporting(true);
+    try {
+      await runCsvExportWithFeedback(db, kind, subjectId);
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
   return (
     <View style={styles.container}>
       {/* Header */}
-      <View style={styles.header}>
-        <TouchableOpacity onPress={() => router.back()} style={styles.backButton}>
-          <Ionicons name="arrow-back" size={24} color={Colors.dark.text} />
+      <View style={[styles.header, { paddingTop: Math.max(insets.top, 20) + Spacing.sm }]}>
+        <View style={styles.headerLeft}>
+          <TouchableOpacity onPress={() => router.back()} style={styles.backButton}>
+            <Ionicons name="arrow-back" size={24} color={Colors.dark.text} />
+          </TouchableOpacity>
+          <Text style={styles.headerTitle}>Manage Subjects</Text>
+        </View>
+        <TouchableOpacity
+          onPress={() => handleExportCsv('subjects')}
+          style={styles.exportHeaderButton}
+          disabled={isExporting}
+          hitSlop={8}
+        >
+          <Ionicons name="share-outline" size={18} color={Colors.amber} />
+          <Text style={styles.exportHeaderText}>{isExporting ? 'Exporting...' : 'CSV'}</Text>
         </TouchableOpacity>
-        <Text style={styles.headerTitle}>Manage Subjects</Text>
       </View>
 
-      <ScrollView style={styles.content} contentContainerStyle={styles.contentInner}>
+      <ScrollView
+        style={styles.content}
+        contentContainerStyle={[
+          styles.contentInner,
+          { paddingBottom: Spacing['3xl'] + insets.bottom },
+        ]}
+      >
         <Text style={styles.description}>
           Tweak held/attended counts or expand a subject below to view which classes you attended by day.
         </Text>
@@ -429,11 +499,13 @@ export default function ManageSubjectsScreen() {
                     manualAttendedOffset={subject.manual_attended_offset}
                     filter={historyFilter}
                     showAll={showAllHistory}
+                    isExporting={isExporting}
                     onFilterChange={(next) => {
                       setHistoryFilter(next);
                       setShowAllHistory(false);
                     }}
                     onToggleShowAll={() => setShowAllHistory((prev) => !prev)}
+                    onExportSubject={() => handleExportCsv('subject', subject.id)}
                   />
                 )}
               </>
@@ -454,12 +526,32 @@ const styles = StyleSheet.create({
   header: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingTop: 60,
+    justifyContent: 'space-between',
     paddingBottom: Spacing.base,
     paddingHorizontal: Spacing.xl,
     backgroundColor: Colors.dark.bgElevated,
     borderBottomWidth: 1,
     borderBottomColor: Colors.dark.border,
+  },
+  headerLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  exportHeaderButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingVertical: 6,
+    paddingHorizontal: Spacing.sm,
+    borderRadius: BorderRadius.sm,
+    borderWidth: 1,
+    borderColor: Colors.amber,
+    backgroundColor: 'rgba(245, 158, 11, 0.1)',
+  },
+  exportHeaderText: {
+    fontSize: Typography.size.xs,
+    fontWeight: Typography.weight.semibold,
+    color: Colors.amber,
   },
   backButton: {
     marginRight: Spacing.md,
@@ -617,9 +709,33 @@ const styles = StyleSheet.create({
     fontStyle: 'italic',
     paddingVertical: Spacing.xs,
   },
+  filterHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: Spacing.xs,
+  },
   filterRow: {
     flexDirection: 'row',
     gap: Spacing.xs,
+    flexWrap: 'wrap',
+    flex: 1,
+  },
+  subjectExportChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingVertical: 4,
+    paddingHorizontal: Spacing.sm,
+    borderRadius: BorderRadius.sm,
+    borderWidth: 1,
+    borderColor: Colors.amber,
+    backgroundColor: 'rgba(245, 158, 11, 0.1)',
+  },
+  subjectExportText: {
+    fontSize: Typography.size.xs,
+    fontWeight: Typography.weight.semibold,
+    color: Colors.amber,
   },
   filterChip: {
     paddingVertical: 4,

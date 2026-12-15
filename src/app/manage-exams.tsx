@@ -10,6 +10,7 @@ import {
   Alert,
 } from 'react-native';
 import { useSQLiteContext } from 'expo-sqlite';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useRouter, useFocusEffect } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
@@ -22,6 +23,7 @@ import { formatDate, parseDate, formatDateDisplay } from '@/utils/dateHelpers';
 
 export default function ManageExamsScreen() {
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const db = useSQLiteContext();
   const [exams, setExams] = useState<ExamPeriod[]>([]);
   
@@ -64,14 +66,20 @@ export default function ManageExamsScreen() {
   return (
     <View style={styles.container}>
       {/* Header */}
-      <View style={styles.header}>
+      <View style={[styles.header, { paddingTop: Math.max(insets.top, 20) + Spacing.sm }]}>
         <TouchableOpacity onPress={() => router.back()} style={styles.backButton}>
           <Ionicons name="arrow-back" size={24} color={Colors.dark.text} />
         </TouchableOpacity>
         <Text style={styles.headerTitle}>Exam Modes</Text>
       </View>
 
-      <ScrollView style={styles.content} contentContainerStyle={styles.contentInner}>
+      <ScrollView
+        style={styles.content}
+        contentContainerStyle={[
+          styles.contentInner,
+          { paddingBottom: Spacing['3xl'] + insets.bottom },
+        ]}
+      >
         <Text style={styles.description}>
           During an exam phase, attendance tracking is paused so you can focus on studying.
         </Text>
@@ -170,7 +178,6 @@ const styles = StyleSheet.create({
   header: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingTop: 60,
     paddingBottom: Spacing.base,
     paddingHorizontal: Spacing.xl,
     backgroundColor: Colors.dark.bgElevated,

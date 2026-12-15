@@ -2,7 +2,7 @@
   "expo": {
     "name": "The 75 Project",
     "slug": "the-75-project",
-    "version": "1.0.0",
+    "version": "2.0.0",
     "orientation": "portrait",
     "icon": "./logos/logo.png",
     "scheme": "the75project",
@@ -36,7 +36,8 @@
         }
       ],
       "expo-sqlite",
-      "@react-native-community/datetimepicker"
+      "@react-native-community/datetimepicker",
+      "expo-sharing"
     ],
     "experiments": {
       "typedRoutes": true,

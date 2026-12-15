@@ -5,6 +5,7 @@
 import React, { useState } from 'react';
 import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
 import { useRouter } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useSQLiteContext } from 'expo-sqlite';
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
@@ -17,6 +18,7 @@ type Mode = 'aggregate' | 'per_subject';
 
 export default function ModeScreen() {
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const db = useSQLiteContext();
   const [selectedMode, setSelectedMode] = useState<Mode>('aggregate');
 
@@ -31,7 +33,7 @@ export default function ModeScreen() {
   };
 
   return (
-    <View style={styles.container}>
+    <View style={[styles.container, { paddingTop: Math.max(insets.top, 20) + Spacing['2xl'] }]}>
       <View style={styles.content}>
         <Text style={styles.stepLabel}>STEP 1 OF 4</Text>
         <Text style={styles.title}>Calculation Mode</Text>
@@ -92,7 +94,7 @@ export default function ModeScreen() {
         </TouchableOpacity>
       </View>
 
-      <View style={styles.footer}>
+      <View style={[styles.footer, { paddingBottom: Math.max(insets.bottom, Spacing.xl) + Spacing.lg }]}>
         <TouchableOpacity style={styles.ctaButton} onPress={handleContinue} activeOpacity={0.8}>
           <Text style={styles.ctaText}>Continue</Text>
           <Ionicons name="arrow-forward" size={20} color="#fff" />
@@ -107,7 +109,6 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: Colors.dark.bg,
     justifyContent: 'space-between',
-    paddingTop: 70,
   },
   content: {
     paddingHorizontal: Spacing['2xl'],

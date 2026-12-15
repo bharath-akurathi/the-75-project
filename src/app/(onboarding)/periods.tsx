@@ -14,6 +14,7 @@ import {
   Alert,
 } from 'react-native';
 import { useRouter } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useSQLiteContext } from 'expo-sqlite';
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
@@ -37,6 +38,7 @@ const DEFAULT_TIMINGS: PeriodEntry[] = [
 
 export default function PeriodsScreen() {
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const db = useSQLiteContext();
   const [periods, setPeriods] = useState<PeriodEntry[]>(DEFAULT_TIMINGS);
 
@@ -80,7 +82,7 @@ export default function PeriodsScreen() {
   };
 
   return (
-    <View style={styles.container}>
+    <View style={[styles.container, { paddingTop: Math.max(insets.top, 20) + Spacing['2xl'] }]}>
       <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
         <Text style={styles.stepLabel}>STEP 3 OF 4</Text>
         <Text style={styles.title}>Period Timings</Text>
@@ -132,7 +134,7 @@ export default function PeriodsScreen() {
         </TouchableOpacity>
       </ScrollView>
 
-      <View style={styles.footer}>
+      <View style={[styles.footer, { paddingBottom: Math.max(insets.bottom, Spacing.xl) + Spacing.lg }]}>
         <TouchableOpacity style={styles.backButton} onPress={() => router.back()}>
           <Ionicons name="arrow-back" size={20} color={Colors.dark.textSecondary} />
           <Text style={styles.backText}>Back</Text>
@@ -151,7 +153,6 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: Colors.dark.bg,
-    paddingTop: 70,
   },
   scroll: {
     flex: 1,

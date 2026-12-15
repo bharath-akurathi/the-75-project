@@ -1,0 +1,202 @@
+import {
+  buildEntireDataCsv,
+  buildSingleSubjectCsv,
+  buildSubjectsSummaryCsv,
+  escapeCsvField,
+  toCsvRow,
+  type FullAppDataSnapshot,
+} from './csvExport';
+
+describe('csvExport', () => {
+  describe('escapeCsvField and toCsvRow', () => {
+    it('escapes commas, quotes, newlines, and nullish values according to RFC 4180', () => {
+      expect(escapeCsvField('Math')).toBe('Math');
+      expect(escapeCsvField('Data Structures, Lab')).toBe('"Data Structures, Lab"');
+      expect(escapeCsvField('He said "Hi"')).toBe('"He said ""Hi"""');
+      expect(escapeCsvField('Line1\nLine2')).toBe('"Line1\nLine2"');
+      expect(escapeCsvField(null)).toBe('');
+      expect(escapeCsvField(undefined)).toBe('');
+
+      expect(toCsvRow(['CS, 101', 12, true])).toBe('"CS, 101",12,true');
+    });
+  });
+
+  describe('buildSubjectsSummaryCsv', () => {
+    it('formats all subjects summary, overall aggregate row, and complete per-subject attendance log', () => {
+      const subjects = [
+        { id: 1, name: 'DBMS', type: 'theory' as const, manual_held_offset: 1, manual_attended_offset: 0 },
+        { id: 2, name: 'AI, ML Lab', type: 'lab' as const, manual_held_offset: 4, manual_attended_offset: 3 },
+      ];
+      const stats = [
+        {
+          subjectId: 1,
+          subjectName: 'DBMS',
+          held: 10,
+          attended: 8,
+          percentage: 80,
+          safeBunks: 0,
+          classesNeeded: 0,
+        },
+      ];
+      const attendanceLog = [
+        {
+          subjectId: 2,
+          subjectName: 'AI, ML Lab',
+          date: '2026-12-15',
+          dayOfWeek: 'Tuesday',
+          periodNum: 3,
+          startTime: '14:00',
+          endTime: '15:30',
+          status: 'attended' as const,
+        },
+        {
+          subjectId: 1,
+          subjectName: 'DBMS',
+          date: '2026-12-14',
+          dayOfWeek: 'Monday',
+          periodNum: 1,
+          startTime: '10:00',
+          endTime: '11:30',
+          status: 'absent' as const,
+        },
+      ];
+
+      const csv = buildSubjectsSummaryCsv(subjects, stats, attendanceLog);
+      const lines = csv.split('\r\n');
+
+      expect(lines[0]).toBe('## SUBJECTS SUMMARY');
+      expect(lines[1]).toBe(
+        'Subject ID,Subject,Type,Held,Attended,Missed,Percentage (%),Safe Bunks,Classes Needed,Manual Held Offset,Manual Attended Offset'
+      );
+      expect(lines[2]).toBe('1,DBMS,theory,10,8,2,80.00,0,0,1,0');
+      expect(lines[3]).toBe('2,"AI, ML Lab",lab,4,3,1,75.00,0,0,4,3');
+      expect(lines[4]).toBe(',OVERALL (Aggregate),,14,11,3,78.57,0,0,5,3');
+      expect(lines[5]).toBe('');
+      expect(lines[6]).toBe('## CLASS ATTENDANCE LOG');
+      expect(lines[7]).toBe(
+        'Subject ID,Subject,Type,Date,Day of Week,Period Number,Start Time,End Time,Status'
+      );
+      expect(lines[8]).toBe('2,"AI, ML Lab",lab,2026-12-15,Tuesday,3,14:00,15:30,attended');
+      expect(lines[9]).toBe('1,DBMS,theory,2026-12-14,Monday,1,10:00,11:30,absent');
+    });
+  });
+
+  describe('buildSingleSubjectCsv', () => {
+    it('exports summary and complete history for a single subject', () => {
+      const subject = {
+        id: 1,
+        name: 'Compiler Design',
+        type: 'theory' as const,
+        manual_held_offset: 0,
+        manual_attended_offset: 0,
+      };
+      const stat = {
+        subjectId: 1,
+        subjectName: 'Compiler Design',
+        held: 2,
+        attended: 1,
+        percentage: 50,
+        safeBunks: -1,
+        classesNeeded: 2,
+      };
+      const entries = [
+        {
+          date: '2026-12-15',
+          dayOfWeek: 'Tuesday',
+          periodNum: 2,
+          startTime: '11:30',
+          endTime: '13:00',
+          status: 'attended' as const,
+        },
+        {
+          date: '2026-12-14',
+          dayOfWeek: 'Monday',
+          periodNum: 1,
+          status: 'absent' as const,
+        },
+      ];
+
+      const csv = buildSingleSubjectCsv(subject, stat, entries);
+      const lines = csv.split('\r\n');
+
+      expect(lines[0]).toBe('## SUBJECTS SUMMARY');
+      expect(lines[2]).toBe('1,Compiler Design,theory,2,1,1,50.00,-1,2,0,0');
+      expect(lines[4]).toBe('## CLASS ATTENDANCE LOG');
+      expect(lines[6]).toBe('1,Compiler Design,theory,2026-12-15,Tuesday,2,11:30,13:00,attended');
+      expect(lines[7]).toBe('1,Compiler Design,theory,2026-12-14,Monday,1,,,absent');
+    });
+  });
+
+  describe('buildEntireDataCsv', () => {
+    it('exports all sections including preferences, subjects, timings, timetable, exams, exceptions, and class log', () => {
+      const snapshot: FullAppDataSnapshot = {
+        exportedAt: '2026-12-16',
+        preferences: {
+          id: 1,
+          calculation_mode: 'per_subject',
+          semester_start: '2026-08-01',
+          semester_end: '2026-12-20',
+          exam_start: null,
+          exam_end: null,
+          onboarding_complete: 1,
+        },
+        subjects: [
+          { id: 1, name: 'Operating Systems', type: 'theory', manual_held_offset: 0, manual_attended_offset: 0 },
+        ],
+        subjectStats: [
+          {
+            subjectId: 1,
+            subjectName: 'Operating Systems',
+            held: 5,
+            attended: 4,
+            percentage: 80,
+            safeBunks: 0,
+            classesNeeded: 0,
+          },
+        ],
+        periodTimings: [{ id: 1, period_num: 1, start_time: '10:00', end_time: '11:30' }],
+        slots: [
+          {
+            id: 10,
+            day_of_week: 'Monday',
+            period_num: 1,
+            subject_id: 1,
+            subject_name: 'Operating Systems',
+            subject_type: 'theory',
+          },
+        ],
+        examPeriods: [{ id: 2, name: 'Midterms', start_date: '2026-10-10', end_date: '2026-10-15' }],
+        exceptions: [{ id: 3, date: '2026-12-14', period_num: 1, subject_id: 1, status: 'absent' }],
+        attendanceLog: [
+          {
+            date: '2026-12-14',
+            dayOfWeek: 'Monday',
+            periodNum: 1,
+            startTime: '10:00',
+            endTime: '11:30',
+            subjectId: 1,
+            subjectName: 'Operating Systems',
+            status: 'absent',
+          },
+        ],
+      };
+
+      const csv = buildEntireDataCsv(snapshot);
+
+      expect(csv).toContain('## PREFERENCES');
+      expect(csv).toContain('2026-12-16,per_subject,2026-08-01,2026-12-20,yes');
+      expect(csv).toContain('## SUBJECTS SUMMARY');
+      expect(csv).toContain('1,Operating Systems,theory,5,4,1,80.00,0,0,0,0');
+      expect(csv).toContain('## PERIOD TIMINGS');
+      expect(csv).toContain('1,10:00,11:30');
+      expect(csv).toContain('## TIMETABLE SLOTS');
+      expect(csv).toContain('10,Monday,1,1,Operating Systems,theory');
+      expect(csv).toContain('## EXAM PERIODS');
+      expect(csv).toContain('2,Midterms,2026-10-10,2026-10-15');
+      expect(csv).toContain('## DAILY EXCEPTIONS');
+      expect(csv).toContain('3,2026-12-14,1,1,Operating Systems,absent');
+      expect(csv).toContain('## CLASS ATTENDANCE LOG');
+      expect(csv).toContain('1,Operating Systems,theory,2026-12-14,Monday,1,10:00,11:30,absent');
+    });
+  });
+});

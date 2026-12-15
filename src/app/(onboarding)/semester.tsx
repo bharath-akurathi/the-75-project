@@ -5,6 +5,7 @@
 import React, { useState } from 'react';
 import { View, Text, TouchableOpacity, StyleSheet, Platform } from 'react-native';
 import { useRouter } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useSQLiteContext } from 'expo-sqlite';
 import DateTimePicker from '@react-native-community/datetimepicker';
 import { Ionicons } from '@expo/vector-icons';
@@ -16,6 +17,7 @@ import { Spacing, BorderRadius } from '@/theme/spacing';
 
 export default function SemesterScreen() {
   const router = useRouter();
+  const insets = useSafeAreaInsets();
   const db = useSQLiteContext();
   const [startDate, setStartDate] = useState(new Date());
   const [endDate, setEndDate] = useState(new Date(new Date().setMonth(new Date().getMonth() + 6)));
@@ -39,7 +41,7 @@ export default function SemesterScreen() {
   };
 
   return (
-    <View style={styles.container}>
+    <View style={[styles.container, { paddingTop: Math.max(insets.top, 20) + Spacing['2xl'] }]}>
       <View style={styles.content}>
         <Text style={styles.stepLabel}>STEP 2 OF 4</Text>
         <Text style={styles.title}>Semester Dates</Text>
@@ -104,7 +106,7 @@ export default function SemesterScreen() {
         )}
       </View>
 
-      <View style={styles.footer}>
+      <View style={[styles.footer, { paddingBottom: Math.max(insets.bottom, Spacing.xl) + Spacing.lg }]}>
         <TouchableOpacity style={styles.backButton} onPress={() => router.back()}>
           <Ionicons name="arrow-back" size={20} color={Colors.dark.textSecondary} />
           <Text style={styles.backText}>Back</Text>
@@ -124,7 +126,6 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: Colors.dark.bg,
     justifyContent: 'space-between',
-    paddingTop: 70,
   },
   content: {
     paddingHorizontal: Spacing['2xl'],

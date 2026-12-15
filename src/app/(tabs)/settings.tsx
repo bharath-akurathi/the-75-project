@@ -14,6 +14,7 @@ import {
   TextInput,
   Platform,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useSQLiteContext } from 'expo-sqlite';
 import { useRouter, useFocusEffect } from 'expo-router';
 import DateTimePicker from '@react-native-community/datetimepicker';
@@ -40,6 +41,7 @@ import type { Subject, TimetableSlotWithSubject, UserPreferences, PeriodTiming }
 import { JsonPasteModal } from '@/components/JsonPasteModal';
 import { validateTimetableJson, extractUniqueSubjects } from '@/utils/jsonValidator';
 import { formatDate, formatDateDisplay, parseDate } from '@/utils/dateHelpers';
+import { runCsvExportWithFeedback } from '@/utils/exportService';
 import { Logo } from '@/components/Logo';
 import { Colors } from '@/theme/colors';
 import { Typography } from '@/theme/typography';
@@ -56,15 +58,18 @@ export default function SettingsScreen() {
   const [showJsonModal, setShowJsonModal] = useState(false);
   const [showDatePicker, setShowDatePicker] = useState(false);
   const router = useRouter();
+  const insets = useSafeAreaInsets();
 
   // Date picker states
   const [showEndPicker, setShowEndPicker] = useState(false);
 
   // Manual slot add state
   const [showAddSlot, setShowAddSlot] = useState(false);
+  const [showSchedule, setShowSchedule] = useState(false);
   const [addSlotDay, setAddSlotDay] = useState('Monday');
   const [addSlotPeriod, setAddSlotPeriod] = useState('');
   const [addSlotSubjectId, setAddSlotSubjectId] = useState<number | null>(null);
+  const [exportingKind, setExportingKind] = useState<'subjects' | 'entire' | null>(null);
 
   const loadData = useCallback(async () => {
     const p = await getPreferences(db);
@@ -138,6 +143,7 @@ export default function SettingsScreen() {
     }
     await addSlot(db, addSlotDay, periodNum, addSlotSubjectId);
     setAddSlotPeriod('');
+    setShowSchedule(true);
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     await loadData();
   };
@@ -176,11 +182,22 @@ export default function SettingsScreen() {
       }
 
       setShowJsonModal(false);
+      setShowSchedule(true);
       await loadData();
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       Alert.alert('Success!', `Imported ${result.data.slots.length} slots.`);
     } catch {
       Alert.alert('Error', 'Failed to import timetable.');
+    }
+  };
+
+  const handleExportCsv = async (kind: 'subjects' | 'entire') => {
+    if (exportingKind) return;
+    setExportingKind(kind);
+    try {
+      await runCsvExportWithFeedback(db, kind);
+    } finally {
+      setExportingKind(null);
     }
   };
 
@@ -225,7 +242,7 @@ export default function SettingsScreen() {
 
   return (
     <View style={styles.container}>
-      <View style={styles.header}>
+      <View style={[styles.header, { paddingTop: Math.max(insets.top, 20) + Spacing.sm }]}>
         <View style={styles.headerRow}>
           <Logo size={28} />
           <Text style={styles.headerTitle}>Settings</Text>
@@ -234,7 +251,7 @@ export default function SettingsScreen() {
 
       <ScrollView
         style={styles.content}
-        contentContainerStyle={styles.contentInner}
+        contentContainerStyle={[styles.contentInner, { paddingBottom: 40 + insets.bottom }]}
         showsVerticalScrollIndicator={false}
       >
         {/* Calculation Mode */}
@@ -422,23 +439,92 @@ export default function SettingsScreen() {
           </View>
         )}
 
-        {/* Timetable Grid */}
-        {DAYS.filter(d => slotsByDay[d]).map((day) => (
-          <View key={day} style={styles.timetableDay}>
-            <Text style={styles.timetableDayLabel}>{day}</Text>
-            {slotsByDay[day]
-              .sort((a, b) => a.period_num - b.period_num)
-              .map((slot) => (
-                <View key={slot.id} style={styles.timetableSlot}>
-                  <Text style={styles.timetableSlotPeriod}>P{slot.period_num}</Text>
-                  <Text style={styles.timetableSlotName} numberOfLines={1}>{slot.subject_name}</Text>
-                  <TouchableOpacity onPress={() => handleDeleteSlot(slot.id)} hitSlop={8}>
-                    <Ionicons name="close" size={16} color={Colors.dark.textMuted} />
-                  </TouchableOpacity>
+        {/* Collapsible Timetable Grid */}
+        {slots.length > 0 && (
+          <>
+            <TouchableOpacity
+              style={styles.settingCard}
+              onPress={() => setShowSchedule((prev) => !prev)}
+            >
+              <View style={styles.settingInfo}>
+                <Ionicons name="grid-outline" size={20} color={Colors.amber} />
+                <View style={styles.settingTextContainer}>
+                  <Text style={styles.settingTitle}>Weekly Schedule</Text>
+                  <Text style={styles.settingSubtitle}>
+                    {showSchedule ? 'Tap to collapse' : `View & edit ${slots.length} scheduled slots`}
+                  </Text>
                 </View>
-              ))}
+              </View>
+              <Ionicons
+                name={showSchedule ? 'chevron-up' : 'chevron-down'}
+                size={18}
+                color={Colors.dark.textMuted}
+              />
+            </TouchableOpacity>
+
+            {showSchedule && (
+              <View style={styles.scheduleContainer}>
+                {DAYS.filter(d => slotsByDay[d]).map((day) => (
+                  <View key={day} style={styles.timetableDay}>
+                    <Text style={styles.timetableDayLabel}>{day}</Text>
+                    {slotsByDay[day]
+                      .sort((a, b) => a.period_num - b.period_num)
+                      .map((slot) => (
+                        <View key={slot.id} style={styles.timetableSlot}>
+                          <Text style={styles.timetableSlotPeriod}>P{slot.period_num}</Text>
+                          <Text style={styles.timetableSlotName} numberOfLines={1}>{slot.subject_name}</Text>
+                          <TouchableOpacity onPress={() => handleDeleteSlot(slot.id)} hitSlop={8}>
+                            <Ionicons name="close" size={16} color={Colors.dark.textMuted} />
+                          </TouchableOpacity>
+                        </View>
+                      ))}
+                  </View>
+                ))}
+              </View>
+            )}
+          </>
+        )}
+
+        {/* Data Export */}
+        <Text style={styles.sectionLabel}>DATA EXPORT</Text>
+
+        <TouchableOpacity
+          style={styles.settingCard}
+          onPress={() => handleExportCsv('subjects')}
+          disabled={exportingKind !== null}
+        >
+          <View style={styles.settingInfo}>
+            <Ionicons name="document-text-outline" size={20} color={Colors.accent} />
+            <View style={styles.settingTextContainer}>
+              <Text style={styles.settingTitle}>
+                {exportingKind === 'subjects' ? 'Exporting Subjects...' : 'Export All Subjects (CSV)'}
+              </Text>
+              <Text style={styles.settingSubtitle}>
+                Summary stats & complete daily class log for all subjects
+              </Text>
+            </View>
           </View>
-        ))}
+          <Ionicons name="share-outline" size={18} color={Colors.dark.textMuted} />
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          style={styles.settingCard}
+          onPress={() => handleExportCsv('entire')}
+          disabled={exportingKind !== null}
+        >
+          <View style={styles.settingInfo}>
+            <Ionicons name="download-outline" size={20} color={Colors.amber} />
+            <View style={styles.settingTextContainer}>
+              <Text style={styles.settingTitle}>
+                {exportingKind === 'entire' ? 'Exporting Entire Data...' : 'Export Entire Data (CSV)'}
+              </Text>
+              <Text style={styles.settingSubtitle}>
+                Preferences, timetable, exams, exceptions & full class log
+              </Text>
+            </View>
+          </View>
+          <Ionicons name="share-outline" size={18} color={Colors.dark.textMuted} />
+        </TouchableOpacity>
 
         {/* Danger Zone */}
         <Text style={[styles.sectionLabel, { color: Colors.danger, marginTop: Spacing['2xl'] }]}>
@@ -451,7 +537,7 @@ export default function SettingsScreen() {
 
         <View style={styles.versionInfo}>
           <Logo size={24} />
-          <Text style={styles.versionText}>The 75 Project v1.0</Text>
+          <Text style={styles.versionText}>The 75 Project v2</Text>
           <Text style={styles.versionSubtext}>MIT License • Built for JNTUH students</Text>
         </View>
       </ScrollView>
@@ -471,7 +557,6 @@ const styles = StyleSheet.create({
     backgroundColor: Colors.dark.bg,
   },
   header: {
-    paddingTop: 60,
     paddingBottom: Spacing.base,
     paddingHorizontal: Spacing.xl,
     backgroundColor: Colors.dark.bgElevated,
@@ -493,7 +578,10 @@ const styles = StyleSheet.create({
   },
   contentInner: {
     padding: Spacing.xl,
-    paddingBottom: 120,
+  },
+  scheduleContainer: {
+    marginTop: Spacing.xs,
+    marginBottom: Spacing.sm,
   },
   sectionLabel: {
     fontSize: Typography.size.xs,

@@ -1,0 +1,350 @@
+/**
+ * The 75 Project — Pure CSV Export Builders
+ * Formats subject attendance summaries, complete per-subject class logs, and full database snapshots into RFC 4180 CSV.
+ */
+
+import {
+  calculateClassesNeeded,
+  calculateSafeBunks,
+  type SubjectClassEntry,
+  type SubjectResult,
+} from '@/database/calculations';
+import type {
+  DailyException,
+  ExamPeriod,
+  PeriodTiming,
+  Subject,
+  TimetableSlotWithSubject,
+  UserPreferences,
+} from '@/database/queries';
+
+export interface AttendanceLogCsvRow extends SubjectClassEntry {
+  subjectId: number;
+  subjectName: string;
+  subjectType?: Subject['type'];
+}
+
+export interface FullAppDataSnapshot {
+  exportedAt: string;
+  preferences: UserPreferences;
+  subjects: Subject[];
+  subjectStats: SubjectResult[];
+  periodTimings: PeriodTiming[];
+  slots: TimetableSlotWithSubject[];
+  examPeriods: ExamPeriod[];
+  exceptions: DailyException[];
+  attendanceLog: AttendanceLogCsvRow[];
+}
+
+interface ResolvedSubjectCsvRow {
+  id: number;
+  name: string;
+  type: Subject['type'];
+  held: number;
+  attended: number;
+  missed: number;
+  percentage: string;
+  safeBunks: number;
+  classesNeeded: number;
+  manualHeldOffset: number;
+  manualAttendedOffset: number;
+}
+
+/**
+ * Escapes a single CSV cell according to RFC 4180.
+ */
+export function escapeCsvField(value: string | number | boolean | null | undefined): string {
+  if (value === null || value === undefined) return '';
+  const str = String(value);
+  if (/[",\r\n]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+/**
+ * Formats an array of cell values into a single CSV line.
+ */
+export function toCsvRow(fields: Array<string | number | boolean | null | undefined>): string {
+  return fields.map(escapeCsvField).join(',');
+}
+
+function resolveSubjectRows(
+  subjects: Subject[],
+  stats: SubjectResult[]
+): ResolvedSubjectCsvRow[] {
+  const statsById = new Map(stats.map((s) => [s.subjectId, s]));
+
+  return subjects.map((subject) => {
+    const stat = statsById.get(subject.id);
+    const held = stat ? stat.held : subject.manual_held_offset;
+    const attended = stat ? stat.attended : subject.manual_attended_offset;
+    const missed = held - attended;
+    const pct = stat ? stat.percentage : held > 0 ? (attended / held) * 100 : 100;
+    const safeBunks = stat ? stat.safeBunks : calculateSafeBunks(attended, held);
+    const classesNeeded = stat ? stat.classesNeeded : calculateClassesNeeded(attended, held);
+
+    return {
+      id: subject.id,
+      name: subject.name,
+      type: subject.type,
+      held,
+      attended,
+      missed,
+      percentage: pct.toFixed(2),
+      safeBunks,
+      classesNeeded,
+      manualHeldOffset: subject.manual_held_offset,
+      manualAttendedOffset: subject.manual_attended_offset,
+    };
+  });
+}
+
+function buildOverallSummaryRow(rows: ResolvedSubjectCsvRow[]): ResolvedSubjectCsvRow {
+  const held = rows.reduce((acc, row) => acc + row.held, 0);
+  const attended = rows.reduce((acc, row) => acc + row.attended, 0);
+  const missed = held - attended;
+  const pct = held > 0 ? (attended / held) * 100 : 100;
+
+  return {
+    id: 0,
+    name: 'OVERALL (Aggregate)',
+    type: 'theory',
+    held,
+    attended,
+    missed,
+    percentage: pct.toFixed(2),
+    safeBunks: calculateSafeBunks(attended, held),
+    classesNeeded: calculateClassesNeeded(attended, held),
+    manualHeldOffset: rows.reduce((acc, row) => acc + row.manualHeldOffset, 0),
+    manualAttendedOffset: rows.reduce((acc, row) => acc + row.manualAttendedOffset, 0),
+  };
+}
+
+function appendSubjectsSummarySection(
+  lines: string[],
+  subjects: Subject[],
+  stats: SubjectResult[],
+  includeOverallRow: boolean
+): void {
+  const rows = resolveSubjectRows(subjects, stats);
+  lines.push(
+    toCsvRow(['## SUBJECTS SUMMARY']),
+    toCsvRow([
+      'Subject ID',
+      'Subject',
+      'Type',
+      'Held',
+      'Attended',
+      'Missed',
+      'Percentage (%)',
+      'Safe Bunks',
+      'Classes Needed',
+      'Manual Held Offset',
+      'Manual Attended Offset',
+    ])
+  );
+
+  for (const row of rows) {
+    lines.push(
+      toCsvRow([
+        row.id,
+        row.name,
+        row.type,
+        row.held,
+        row.attended,
+        row.missed,
+        row.percentage,
+        row.safeBunks,
+        row.classesNeeded,
+        row.manualHeldOffset,
+        row.manualAttendedOffset,
+      ])
+    );
+  }
+
+  if (includeOverallRow) {
+    const overall = buildOverallSummaryRow(rows);
+    lines.push(
+      toCsvRow([
+        '',
+        overall.name,
+        '',
+        overall.held,
+        overall.attended,
+        overall.missed,
+        overall.percentage,
+        overall.safeBunks,
+        overall.classesNeeded,
+        overall.manualHeldOffset,
+        overall.manualAttendedOffset,
+      ])
+    );
+  }
+}
+
+function appendAttendanceLogSection(
+  lines: string[],
+  attendanceLog: AttendanceLogCsvRow[],
+  subjectTypesById?: Map<number, Subject['type']>
+): void {
+  lines.push(
+    toCsvRow(['## CLASS ATTENDANCE LOG']),
+    toCsvRow([
+      'Subject ID',
+      'Subject',
+      'Type',
+      'Date',
+      'Day of Week',
+      'Period Number',
+      'Start Time',
+      'End Time',
+      'Status',
+    ])
+  );
+
+  for (const entry of attendanceLog) {
+    lines.push(
+      toCsvRow([
+        entry.subjectId,
+        entry.subjectName,
+        entry.subjectType ?? subjectTypesById?.get(entry.subjectId) ?? '',
+        entry.date,
+        entry.dayOfWeek,
+        entry.periodNum,
+        entry.startTime ?? '',
+        entry.endTime ?? '',
+        entry.status,
+      ])
+    );
+  }
+}
+
+/**
+ * Builds a CSV export with current attendance metrics for all subjects plus their complete class history.
+ */
+export function buildSubjectsSummaryCsv(
+  subjects: Subject[],
+  stats: SubjectResult[],
+  attendanceLog: AttendanceLogCsvRow[] = []
+): string {
+  const lines: string[] = [];
+  const subjectTypesById = new Map(subjects.map((s) => [s.id, s.type]));
+
+  appendSubjectsSummarySection(lines, subjects, stats, true);
+  lines.push('');
+  appendAttendanceLogSection(lines, attendanceLog, subjectTypesById);
+
+  return lines.join('\r\n');
+}
+
+/**
+ * Builds a CSV export for a single subject's summary metrics and its complete class attendance log.
+ */
+export function buildSingleSubjectCsv(
+  subject: Subject,
+  stat: SubjectResult | undefined,
+  entries: SubjectClassEntry[]
+): string {
+  const lines: string[] = [];
+  const attendanceLog: AttendanceLogCsvRow[] = entries.map((entry) => ({
+    ...entry,
+    subjectId: subject.id,
+    subjectName: subject.name,
+    subjectType: subject.type,
+  }));
+
+  appendSubjectsSummarySection(lines, [subject], stat ? [stat] : [], false);
+  lines.push('');
+  appendAttendanceLogSection(lines, attendanceLog);
+
+  return lines.join('\r\n');
+}
+
+/**
+ * Builds a complete CSV export covering preferences, subjects, timings, timetable, exams, exceptions, and class log.
+ */
+export function buildEntireDataCsv(snapshot: FullAppDataSnapshot): string {
+  const subjectNameById = new Map(snapshot.subjects.map((s) => [s.id, s.name]));
+  const subjectTypesById = new Map(snapshot.subjects.map((s) => [s.id, s.type]));
+
+  const lines: string[] = [
+    toCsvRow(['## PREFERENCES']),
+    toCsvRow([
+      'Exported At',
+      'Calculation Mode',
+      'Semester Start',
+      'Semester End',
+      'Onboarding Complete',
+    ]),
+    toCsvRow([
+      snapshot.exportedAt,
+      snapshot.preferences.calculation_mode,
+      snapshot.preferences.semester_start,
+      snapshot.preferences.semester_end,
+      snapshot.preferences.onboarding_complete === 1 ? 'yes' : 'no',
+    ]),
+    '',
+  ];
+
+  appendSubjectsSummarySection(lines, snapshot.subjects, snapshot.subjectStats, true);
+
+  lines.push(
+    '',
+    toCsvRow(['## PERIOD TIMINGS']),
+    toCsvRow(['Period Number', 'Start Time', 'End Time'])
+  );
+  for (const timing of snapshot.periodTimings) {
+    lines.push(toCsvRow([timing.period_num, timing.start_time, timing.end_time]));
+  }
+
+  lines.push(
+    '',
+    toCsvRow(['## TIMETABLE SLOTS']),
+    toCsvRow(['Slot ID', 'Day of Week', 'Period Number', 'Subject ID', 'Subject Name', 'Subject Type'])
+  );
+  for (const slot of snapshot.slots) {
+    lines.push(
+      toCsvRow([
+        slot.id,
+        slot.day_of_week,
+        slot.period_num,
+        slot.subject_id,
+        slot.subject_name,
+        slot.subject_type,
+      ])
+    );
+  }
+
+  lines.push(
+    '',
+    toCsvRow(['## EXAM PERIODS']),
+    toCsvRow(['Exam ID', 'Name', 'Start Date', 'End Date'])
+  );
+  for (const exam of snapshot.examPeriods) {
+    lines.push(toCsvRow([exam.id, exam.name, exam.start_date, exam.end_date]));
+  }
+
+  lines.push(
+    '',
+    toCsvRow(['## DAILY EXCEPTIONS']),
+    toCsvRow(['Exception ID', 'Date', 'Period Number', 'Subject ID', 'Subject Name', 'Status'])
+  );
+  for (const ex of snapshot.exceptions) {
+    lines.push(
+      toCsvRow([
+        ex.id,
+        ex.date,
+        ex.period_num,
+        ex.subject_id,
+        subjectNameById.get(ex.subject_id) ?? '',
+        ex.status,
+      ])
+    );
+  }
+
+  lines.push('');
+  appendAttendanceLogSection(lines, snapshot.attendanceLog, subjectTypesById);
+
+  return lines.join('\r\n');
+}

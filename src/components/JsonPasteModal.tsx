@@ -13,7 +13,9 @@ import {
   StyleSheet,
   ScrollView,
   Alert,
+  Platform,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Clipboard from 'expo-clipboard';
 import { Ionicons } from '@expo/vector-icons';
 import { Colors } from '@/theme/colors';
@@ -47,6 +49,7 @@ interface JsonPasteModalProps {
 }
 
 export function JsonPasteModal({ visible, onClose, onImport }: JsonPasteModalProps) {
+  const insets = useSafeAreaInsets();
   const [jsonText, setJsonText] = useState('');
   const [promptCopied, setPromptCopied] = useState(false);
 
@@ -67,7 +70,12 @@ export function JsonPasteModal({ visible, onClose, onImport }: JsonPasteModalPro
   return (
     <Modal visible={visible} animationType="slide" presentationStyle="pageSheet">
       <View style={styles.container}>
-        <View style={styles.header}>
+        <View
+          style={[
+            styles.header,
+            Platform.OS !== 'ios' && { paddingTop: Math.max(insets.top, Spacing['2xl']) },
+          ]}
+        >
           <Text style={styles.title}>Import Timetable</Text>
           <TouchableOpacity onPress={onClose} style={styles.closeButton}>
             <Ionicons name="close" size={24} color={Colors.dark.text} />
@@ -132,7 +140,7 @@ export function JsonPasteModal({ visible, onClose, onImport }: JsonPasteModalPro
         </ScrollView>
 
         {/* Import Button */}
-        <View style={styles.footer}>
+        <View style={[styles.footer, { paddingBottom: Math.max(insets.bottom, Spacing.xl) + Spacing.base }]}>
           <TouchableOpacity
             style={[styles.importButton, !jsonText.trim() && styles.importButtonDisabled]}
             onPress={handleImport}
