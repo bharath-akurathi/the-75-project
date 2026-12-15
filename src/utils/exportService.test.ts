@@ -7,9 +7,10 @@ const mockFileCreate = jest.fn();
 const mockFileWrite = jest.fn();
 
 jest.mock('expo-file-system', () => ({
-  Paths: { cache: '/mock-cache' },
+  Paths: { document: '/mock-documents', cache: '/mock-cache' },
   File: jest.fn().mockImplementation((_dir: string, filename: string) => ({
-    uri: `/mock-cache/${filename}`,
+    uri: `/mock-documents/${filename}`,
+    exists: true,
     create: mockFileCreate,
     write: mockFileWrite,
   })),
@@ -45,9 +46,9 @@ function createMockDb(overrides?: {
     note: string | null;
   }>;
 }): SQLiteDatabase {
-  const semesterStart = overrides?.semesterStart ?? '';
+  const semesterStart = overrides?.semesterStart ?? '2026-12-01';
   const subjects = overrides?.subjects ?? [
-    { id: 1, name: 'DBMS Lab', type: 'lab', manual_held_offset: 1, manual_attended_offset: 1 },
+    { id: 1, name: 'DBMS Lab', type: 'lab', manual_held_offset: 0, manual_attended_offset: 0 },
   ];
   const manualAdjustments = overrides?.manualAdjustments ?? [
     {
@@ -85,11 +86,12 @@ describe('exportService', () => {
     (Sharing.isAvailableAsync as jest.Mock).mockResolvedValue(true);
   });
 
-  it('exports single subject CSV with dated manual adjustments even without semester_start', async () => {
-    const db = createMockDb();
+  it('exports single subject CSV to durable document storage with dated manual adjustments', async () => {
+    const db = createMockDb({ semesterStart: '2026-12-01' });
     const res = await exportSingleSubjectCsv(db, 1);
 
     expect(res.filename).toMatch(/^the75-dbms-lab-\d{4}-\d{2}-\d{2}\.csv$/);
+    expect(res.uri).toBe(`/mock-documents/${res.filename}`);
     expect(res.shared).toBe(true);
     expect(mockFileWrite).toHaveBeenCalledTimes(1);
     const writtenCsv = mockFileWrite.mock.calls[0][0] as string;
@@ -100,7 +102,7 @@ describe('exportService', () => {
   });
 
   it('exports all subjects summary CSV and entire data CSV with manual adjustments', async () => {
-    const db = createMockDb();
+    const db = createMockDb({ semesterStart: '2026-12-01' });
     const subjectsRes = await exportSubjectsSummaryCsv(db);
     expect(subjectsRes.filename).toMatch(/^the75-subjects-\d{4}-\d{2}-\d{2}\.csv$/);
     expect(mockFileWrite.mock.calls[0][0]).toContain('## MANUAL ADJUSTMENTS');
@@ -114,13 +116,13 @@ describe('exportService', () => {
   });
 
   it('throws clear errors when database or subject is missing', async () => {
-    const emptyDb = createMockDb({ subjects: [], manualAdjustments: [] });
+    const emptyDb = createMockDb({ semesterStart: '', subjects: [], manualAdjustments: [] });
     await expect(exportSubjectsSummaryCsv(emptyDb)).rejects.toThrow('No subjects found');
     await expect(exportEntireDataCsv(emptyDb)).rejects.toThrow('No attendance data found');
     await expect(exportSingleSubjectCsv(emptyDb, 999)).rejects.toThrow('Subject not found');
   });
 
-  it('shows local-save alert when sharing is unavailable and error alert on failure', async () => {
+  it('saves to durable app documents when sharing is unavailable and alerts on share failure', async () => {
     const alertSpy = jest.spyOn(Alert, 'alert').mockImplementation(() => {});
     const db = createMockDb();
 
@@ -128,8 +130,15 @@ describe('exportService', () => {
     await runCsvExportWithFeedback(db, 'subjects');
     expect(Haptics.notificationAsync).toHaveBeenCalledTimes(1);
     expect(alertSpy).toHaveBeenCalledWith(
-      'Export Saved',
-      expect.stringContaining('sharing is unavailable')
+      'Saved to App Documents',
+      expect.stringContaining('/mock-documents/')
+    );
+
+    (Sharing.shareAsync as jest.Mock).mockRejectedValueOnce(new Error('No share targets'));
+    await runCsvExportWithFeedback(db, 'subjects');
+    expect(alertSpy).toHaveBeenCalledWith(
+      'Export Failed',
+      expect.stringContaining('sharing failed: No share targets')
     );
 
     await runCsvExportWithFeedback(db, 'subject');

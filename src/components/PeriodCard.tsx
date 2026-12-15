@@ -16,11 +16,13 @@ export type PeriodStatus = 'present' | 'absent' | 'cancelled';
 
 interface PeriodCardProps {
   periodNum: number;
+  endPeriodNum?: number | null;
   subjectName: string;
   subjectType: string;
   startTime?: string;
   endTime?: string;
   status: PeriodStatus;
+  disabled?: boolean;
   onStatusChange: (status: PeriodStatus) => void;
 }
 
@@ -59,11 +61,13 @@ const STATUS_BUTTONS: Array<{
  */
 export function PeriodCard({
   periodNum,
+  endPeriodNum,
   subjectName,
   subjectType,
   startTime,
   endTime,
   status,
+  disabled = false,
   onStatusChange,
 }: PeriodCardProps) {
   const statusColors = {
@@ -74,23 +78,30 @@ export function PeriodCard({
 
   const currentColors = statusColors[status];
   const isLab = subjectType === 'lab';
+  const hasSpannedPeriods = Boolean(endPeriodNum && endPeriodNum > periodNum);
 
   const handleStatusPress = (newStatus: PeriodStatus) => {
+    if (disabled) return;
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     onStatusChange(newStatus);
   };
 
+  const periodBadgeLabel = hasSpannedPeriods ? `P${periodNum}-${endPeriodNum}` : `P${periodNum}`;
+  const periodRangeLabel = hasSpannedPeriods
+    ? `Periods ${periodNum}-${endPeriodNum}`
+    : `Period ${periodNum}`;
+
   const timeDisplay =
     startTime && endTime
       ? `${formatTime(startTime)} - ${formatTime(endTime)}`
-      : `Period ${periodNum}`;
+      : periodRangeLabel;
 
   return (
     <View style={[styles.card, { backgroundColor: currentColors.bg, borderColor: currentColors.border }]}>
       <View style={styles.header}>
         <View style={styles.headerLeft}>
           <View style={[styles.periodBadge, { backgroundColor: currentColors.border }]}>
-            <Text style={[styles.periodNum, { color: currentColors.text }]}>P{periodNum}</Text>
+            <Text style={[styles.periodNum, { color: currentColors.text }]}>{periodBadgeLabel}</Text>
           </View>
           <View style={styles.subjectInfo}>
             <View style={styles.subjectTitleRow}>
@@ -120,6 +131,7 @@ export function PeriodCard({
                 isActive && { backgroundColor: btn.color, borderColor: btn.color },
               ]}
               onPress={() => handleStatusPress(btn.key)}
+              disabled={disabled}
             >
               <Ionicons
                 name={isActive ? btn.activeIcon : btn.inactiveIcon}

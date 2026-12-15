@@ -67,6 +67,7 @@ export default function RootLayout() {
               headerShown: false,
               contentStyle: { backgroundColor: Colors.dark.bg },
               animation: 'fade',
+              gestureEnabled: false,
             }}
           >
             <Stack.Screen name="(onboarding)" />

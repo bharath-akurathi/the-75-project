@@ -4,6 +4,8 @@
  */
 
 import type { SQLiteDatabase } from 'expo-sqlite';
+import type { ValidatedTimetableData } from '@/utils/jsonValidator';
+import { formatDate, getPreviousDateStr } from '@/utils/dateHelpers';
 
 // ============================================================
 // Types
@@ -38,7 +40,40 @@ export interface TimetableSlot {
   id: number;
   day_of_week: string;
   period_num: number;
+  end_period_num: number | null;
   subject_id: number;
+  effective_from: string | null;
+  effective_to: string | null;
+}
+
+export type SlotConflictResolution = 'fail' | 'replace_prospective' | 'replace_retrospective';
+
+export interface TimetableConflict {
+  day: string;
+  periodNum: number;
+  existingSlotId: number;
+  existingSubjectId: number;
+  existingSubjectName: string;
+  incomingSubjectName: string;
+}
+
+export interface ImportTimetableResult {
+  importedSubjects: number;
+  addedSlots: number;
+  skippedDuplicates: number;
+  replacedSlots: number;
+  conflicts: TimetableConflict[];
+}
+
+export class SlotConflictError extends Error {
+  constructor(
+    public readonly day: string,
+    public readonly periodNum: number,
+    public readonly existingSubjectName: string
+  ) {
+    super(`${day} Period ${periodNum} is already assigned to ${existingSubjectName}.`);
+    this.name = 'SlotConflictError';
+  }
 }
 
 export interface TimetableSlotWithSubject extends TimetableSlot {
@@ -254,113 +289,189 @@ export async function getManualAdjustments(
 }
 
 /**
- * Records a dated manual held/attended adjustment and updates the subject offsets atomically.
+ * Records a dated manual adjustment without altering legacy undated offsets on Subjects.
  */
 export async function addManualAdjustment(
   db: SQLiteDatabase,
   input: AddManualAdjustmentInput
 ): Promise<number> {
-  let insertedId = 0;
   const trimmedNote = input.note?.trim() || null;
-
-  await db.withTransactionAsync(async () => {
-    const result = await db.runAsync(
-      `INSERT INTO ManualAdjustments (subject_id, date, held_delta, attended_delta, action_type, note)
-       VALUES (?, ?, ?, ?, ?, ?);`,
-      [
-        input.subjectId,
-        input.date,
-        input.heldDelta,
-        input.attendedDelta,
-        input.actionType,
-        trimmedNote,
-      ]
-    );
-    insertedId = result.lastInsertRowId;
-
-    await db.runAsync(
-      `UPDATE Subjects
-       SET manual_held_offset = manual_held_offset + ?,
-           manual_attended_offset = manual_attended_offset + ?
-       WHERE id = ?;`,
-      [input.heldDelta, input.attendedDelta, input.subjectId]
-    );
-  });
-
-  return insertedId;
+  const result = await db.runAsync(
+    `INSERT INTO ManualAdjustments (subject_id, date, held_delta, attended_delta, action_type, note)
+     VALUES (?, ?, ?, ?, ?, ?);`,
+    [
+      input.subjectId,
+      input.date,
+      input.heldDelta,
+      input.attendedDelta,
+      input.actionType,
+      trimmedNote,
+    ]
+  );
+  return result.lastInsertRowId;
 }
 
 /**
- * Deletes a dated manual adjustment and reverses its delta on the subject atomically.
+ * Deletes a dated manual adjustment cleanly from ManualAdjustments.
  */
 export async function deleteManualAdjustment(
   db: SQLiteDatabase,
   adjustmentId: number
 ): Promise<void> {
-  const existing = await db.getFirstAsync<ManualAdjustment>(
-    'SELECT * FROM ManualAdjustments WHERE id = ?;',
-    [adjustmentId]
-  );
-  if (!existing) return;
-
-  await db.withTransactionAsync(async () => {
-    await db.runAsync('DELETE FROM ManualAdjustments WHERE id = ?;', [adjustmentId]);
-    await db.runAsync(
-      `UPDATE Subjects
-       SET manual_held_offset = manual_held_offset - ?,
-           manual_attended_offset = manual_attended_offset - ?
-       WHERE id = ?;`,
-      [existing.held_delta, existing.attended_delta, existing.subject_id]
-    );
-  });
+  await db.runAsync('DELETE FROM ManualAdjustments WHERE id = ?;', [adjustmentId]);
 }
 
 // ============================================================
 // Timetable Slots
 // ============================================================
 
+const SLOT_WITH_SUBJECT_SELECT = `
+  SELECT ts.*, s.name as subject_name, s.type as subject_type,
+         pt_start.start_time as start_time,
+         pt_end.end_time as end_time
+  FROM TimetableSlots ts
+  JOIN Subjects s ON ts.subject_id = s.id
+  LEFT JOIN PeriodTimings pt_start ON ts.period_num = pt_start.period_num
+  LEFT JOIN PeriodTimings pt_end ON COALESCE(ts.end_period_num, ts.period_num) = pt_end.period_num
+`;
+
 export async function getAllSlots(db: SQLiteDatabase): Promise<TimetableSlotWithSubject[]> {
   return db.getAllAsync<TimetableSlotWithSubject>(
-    `SELECT ts.*, s.name as subject_name, s.type as subject_type,
-            pt.start_time, pt.end_time
-     FROM TimetableSlots ts
-     JOIN Subjects s ON ts.subject_id = s.id
-     LEFT JOIN PeriodTimings pt ON ts.period_num = pt.period_num
+    `${SLOT_WITH_SUBJECT_SELECT}
+     ORDER BY ts.day_of_week, ts.period_num, ts.id;`
+  );
+}
+
+export async function getActiveSlots(db: SQLiteDatabase): Promise<TimetableSlotWithSubject[]> {
+  return db.getAllAsync<TimetableSlotWithSubject>(
+    `${SLOT_WITH_SUBJECT_SELECT}
+     WHERE ts.effective_to IS NULL
      ORDER BY ts.day_of_week, ts.period_num;`
   );
 }
 
 export async function getSlotsForDay(
   db: SQLiteDatabase,
-  dayOfWeek: string
+  dayOfWeek: string,
+  dateStr?: string
 ): Promise<TimetableSlotWithSubject[]> {
+  if (dateStr) {
+    return db.getAllAsync<TimetableSlotWithSubject>(
+      `${SLOT_WITH_SUBJECT_SELECT}
+       WHERE ts.day_of_week = ?
+         AND (ts.effective_from IS NULL OR ts.effective_from <= ?)
+         AND (ts.effective_to IS NULL OR ts.effective_to >= ?)
+       ORDER BY ts.period_num;`,
+      [dayOfWeek, dateStr, dateStr]
+    );
+  }
+
   return db.getAllAsync<TimetableSlotWithSubject>(
-    `SELECT ts.*, s.name as subject_name, s.type as subject_type,
-            pt.start_time, pt.end_time
-     FROM TimetableSlots ts
-     JOIN Subjects s ON ts.subject_id = s.id
-     LEFT JOIN PeriodTimings pt ON ts.period_num = pt.period_num
+    `${SLOT_WITH_SUBJECT_SELECT}
      WHERE ts.day_of_week = ?
+       AND ts.effective_to IS NULL
      ORDER BY ts.period_num;`,
     [dayOfWeek]
   );
+}
+
+async function closeOrDeleteSlotForProspectiveChange(
+  db: SQLiteDatabase,
+  slotId: number,
+  effectiveDate: string
+): Promise<void> {
+  const existing = await db.getFirstAsync<TimetableSlot>(
+    'SELECT * FROM TimetableSlots WHERE id = ?;',
+    [slotId]
+  );
+  if (!existing) return;
+
+  if (existing.effective_from && existing.effective_from >= effectiveDate) {
+    await db.runAsync('DELETE FROM TimetableSlots WHERE id = ?;', [slotId]);
+    return;
+  }
+
+  const prevDate = getPreviousDateStr(effectiveDate);
+  await db.runAsync('UPDATE TimetableSlots SET effective_to = ? WHERE id = ?;', [
+    prevDate,
+    slotId,
+  ]);
 }
 
 export async function addSlot(
   db: SQLiteDatabase,
   dayOfWeek: string,
   periodNum: number,
-  subjectId: number
+  subjectId: number,
+  options?: {
+    effectiveFrom?: string | null;
+    endPeriodNum?: number | null;
+    onConflict?: SlotConflictResolution;
+  }
 ): Promise<number> {
+  const effectiveFrom = options?.effectiveFrom ?? null;
+  const endPeriodNum = options?.endPeriodNum ?? null;
+  const onConflict = options?.onConflict ?? 'fail';
+
+  const existingActive = await db.getFirstAsync<TimetableSlotWithSubject>(
+    `${SLOT_WITH_SUBJECT_SELECT}
+     WHERE ts.day_of_week = ? AND ts.period_num = ? AND ts.effective_to IS NULL
+     LIMIT 1;`,
+    [dayOfWeek, periodNum]
+  );
+
+  if (existingActive) {
+    if (existingActive.subject_id === subjectId) {
+      if (endPeriodNum !== null && endPeriodNum !== existingActive.end_period_num) {
+        await db.runAsync('UPDATE TimetableSlots SET end_period_num = ? WHERE id = ?;', [
+          endPeriodNum,
+          existingActive.id,
+        ]);
+      }
+      return existingActive.id;
+    }
+
+    if (onConflict === 'fail') {
+      throw new SlotConflictError(dayOfWeek, periodNum, existingActive.subject_name);
+    }
+
+    let newSlotId = 0;
+    await db.withTransactionAsync(async () => {
+      if (onConflict === 'replace_prospective') {
+        const changeDate = effectiveFrom ?? formatDate(new Date());
+        await closeOrDeleteSlotForProspectiveChange(db, existingActive.id, changeDate);
+      } else {
+        await db.runAsync('DELETE FROM TimetableSlots WHERE id = ?;', [existingActive.id]);
+      }
+
+      const result = await db.runAsync(
+        `INSERT INTO TimetableSlots (day_of_week, period_num, end_period_num, subject_id, effective_from, effective_to)
+         VALUES (?, ?, ?, ?, ?, NULL);`,
+        [dayOfWeek, periodNum, endPeriodNum, subjectId, effectiveFrom]
+      );
+      newSlotId = result.lastInsertRowId;
+    });
+    return newSlotId;
+  }
+
   const result = await db.runAsync(
-    'INSERT INTO TimetableSlots (day_of_week, period_num, subject_id) VALUES (?, ?, ?);',
-    [dayOfWeek, periodNum, subjectId]
+    `INSERT INTO TimetableSlots (day_of_week, period_num, end_period_num, subject_id, effective_from, effective_to)
+     VALUES (?, ?, ?, ?, ?, NULL);`,
+    [dayOfWeek, periodNum, endPeriodNum, subjectId, effectiveFrom]
   );
   return result.lastInsertRowId;
 }
 
 export async function deleteSlot(db: SQLiteDatabase, id: number): Promise<void> {
   await db.runAsync('DELETE FROM TimetableSlots WHERE id = ?;', [id]);
+}
+
+export async function deleteSlotProspective(
+  db: SQLiteDatabase,
+  id: number,
+  effectiveDate: string = formatDate(new Date())
+): Promise<void> {
+  await closeOrDeleteSlotForProspectiveChange(db, id, effectiveDate);
 }
 
 export async function deleteSlotByDayAndPeriod(
@@ -378,9 +489,186 @@ export async function bulkInsertSlots(
   db: SQLiteDatabase,
   slots: { day_of_week: string; period_num: number; subject_id: number }[]
 ): Promise<void> {
-  for (const slot of slots) {
-    await addSlot(db, slot.day_of_week, slot.period_num, slot.subject_id);
+  await db.withTransactionAsync(async () => {
+    for (const slot of slots) {
+      await addSlot(db, slot.day_of_week, slot.period_num, slot.subject_id);
+    }
+  });
+}
+
+/**
+ * Shared atomic timetable importer used by both Onboarding and Settings.
+ * Validates internal payload consistency, resolves subjects case-insensitively,
+ * detects period conflicts, and commits subjects and slots together idempotently.
+ */
+export async function importTimetableData(
+  db: SQLiteDatabase,
+  data: ValidatedTimetableData,
+  options?: {
+    effectiveFrom?: string | null;
+    onConflict?: SlotConflictResolution;
   }
+): Promise<ImportTimetableResult> {
+  const effectiveFrom = options?.effectiveFrom ?? null;
+  const onConflict = options?.onConflict ?? 'fail';
+
+  // Deduplicate exact identical slots and detect conflicting subjects inside the payload
+  const dedupedByKey = new Map<
+    string,
+    {
+      day: string;
+      period_number: number;
+      end_period_number: number | null;
+      subject_raw: string;
+      is_lab: boolean;
+    }
+  >();
+
+  for (const slot of data.slots) {
+    const key = `${slot.day}|${slot.period_number}`;
+    const existingPayload = dedupedByKey.get(key);
+    if (existingPayload) {
+      if (existingPayload.subject_raw.toLowerCase() !== slot.subject_raw.toLowerCase()) {
+        throw new Error(
+          `Conflicting subjects for ${slot.day} Period ${slot.period_number}: "${existingPayload.subject_raw}" and "${slot.subject_raw}".`
+        );
+      }
+      if (slot.is_lab) existingPayload.is_lab = true;
+      if (
+        slot.end_period_number !== undefined &&
+        (existingPayload.end_period_number === null ||
+          slot.end_period_number > existingPayload.end_period_number)
+      ) {
+        existingPayload.end_period_number = slot.end_period_number;
+      }
+      continue;
+    }
+
+    dedupedByKey.set(key, {
+      day: slot.day,
+      period_number: slot.period_number,
+      end_period_number: slot.end_period_number ?? null,
+      subject_raw: slot.subject_raw.trim(),
+      is_lab: slot.is_lab,
+    });
+  }
+
+  const normalizedSlots = Array.from(dedupedByKey.values());
+  const existingSubjects = await getAllSubjects(db);
+  const activeSlots = await getActiveSlots(db);
+
+  const activeByKey = new Map<string, TimetableSlotWithSubject>();
+  for (const active of activeSlots) {
+    activeByKey.set(`${active.day_of_week}|${active.period_num}`, active);
+  }
+
+  const conflicts: TimetableConflict[] = [];
+  for (const incoming of normalizedSlots) {
+    const active = activeByKey.get(`${incoming.day}|${incoming.period_number}`);
+    if (
+      active &&
+      active.subject_name.trim().toLowerCase() !== incoming.subject_raw.toLowerCase()
+    ) {
+      conflicts.push({
+        day: incoming.day,
+        periodNum: incoming.period_number,
+        existingSlotId: active.id,
+        existingSubjectId: active.subject_id,
+        existingSubjectName: active.subject_name,
+        incomingSubjectName: incoming.subject_raw,
+      });
+    }
+  }
+
+  if (conflicts.length > 0 && onConflict === 'fail') {
+    return {
+      importedSubjects: 0,
+      addedSlots: 0,
+      skippedDuplicates: 0,
+      replacedSlots: 0,
+      conflicts,
+    };
+  }
+
+  let importedSubjects = 0;
+  let addedSlots = 0;
+  let skippedDuplicates = 0;
+  let replacedSlots = 0;
+
+  await db.withTransactionAsync(async () => {
+    const subjectMap = new Map<string, { id: number; type: 'theory' | 'lab' }>();
+    for (const s of existingSubjects) {
+      subjectMap.set(s.name.trim().toLowerCase(), { id: s.id, type: s.type });
+    }
+
+    for (const slot of normalizedSlots) {
+      const nameKey = slot.subject_raw.toLowerCase();
+      const existingSubj = subjectMap.get(nameKey);
+      if (!existingSubj) {
+        const type: 'theory' | 'lab' = slot.is_lab ? 'lab' : 'theory';
+        const res = await db.runAsync('INSERT INTO Subjects (name, type) VALUES (?, ?);', [
+          slot.subject_raw,
+          type,
+        ]);
+        subjectMap.set(nameKey, { id: res.lastInsertRowId, type });
+        importedSubjects++;
+      } else if (slot.is_lab && existingSubj.type !== 'lab') {
+        await db.runAsync("UPDATE Subjects SET type = 'lab' WHERE id = ?;", [existingSubj.id]);
+        existingSubj.type = 'lab';
+      }
+    }
+
+    for (const slot of normalizedSlots) {
+      const subjectInfo = subjectMap.get(slot.subject_raw.toLowerCase());
+      if (!subjectInfo) continue;
+
+      const existingActive = activeByKey.get(`${slot.day}|${slot.period_number}`);
+      if (existingActive) {
+        if (existingActive.subject_id === subjectInfo.id) {
+          if (
+            slot.end_period_number !== null &&
+            slot.end_period_number !== existingActive.end_period_num
+          ) {
+            await db.runAsync('UPDATE TimetableSlots SET end_period_num = ? WHERE id = ?;', [
+              slot.end_period_number,
+              existingActive.id,
+            ]);
+          }
+          skippedDuplicates++;
+          continue;
+        }
+
+        if (onConflict === 'replace_prospective') {
+          const changeDate = effectiveFrom ?? formatDate(new Date());
+          await closeOrDeleteSlotForProspectiveChange(db, existingActive.id, changeDate);
+        } else {
+          await db.runAsync('DELETE FROM TimetableSlots WHERE id = ?;', [existingActive.id]);
+        }
+        replacedSlots++;
+      }
+
+      await db.runAsync(
+        `INSERT INTO TimetableSlots (day_of_week, period_num, end_period_num, subject_id, effective_from, effective_to)
+         VALUES (?, ?, ?, ?, ?, NULL);`,
+        [
+          slot.day,
+          slot.period_number,
+          slot.end_period_number,
+          subjectInfo.id,
+          effectiveFrom,
+        ]
+      );
+      addedSlots++;
+    }
+  });
+
+  return {
+    importedSubjects,
+    addedSlots,
+    skippedDuplicates,
+    replacedSlots,
+    conflicts: [],
+  };
 }
 
 // ============================================================
@@ -440,15 +728,17 @@ export async function getExceptionsBetween(
 // ============================================================
 
 export async function resetAllData(db: SQLiteDatabase): Promise<void> {
-  await db.execAsync(`
-    DELETE FROM ManualAdjustments;
-    DELETE FROM DailyExceptions;
-    DELETE FROM TimetableSlots;
-    DELETE FROM Subjects;
-    DELETE FROM PeriodTimings;
-    DELETE FROM ExamPeriods;
-    UPDATE UserPreferences SET calculation_mode = 'aggregate', semester_start = '', semester_end = '', exam_start = NULL, exam_end = NULL, onboarding_complete = 0 WHERE id = 1;
-  `);
+  await db.withTransactionAsync(async () => {
+    await db.execAsync(`
+      DELETE FROM ManualAdjustments;
+      DELETE FROM DailyExceptions;
+      DELETE FROM TimetableSlots;
+      DELETE FROM Subjects;
+      DELETE FROM PeriodTimings;
+      DELETE FROM ExamPeriods;
+      UPDATE UserPreferences SET calculation_mode = 'aggregate', semester_start = '', semester_end = '', exam_start = NULL, exam_end = NULL, onboarding_complete = 0 WHERE id = 1;
+    `);
+  });
 }
 
 // ============================================================

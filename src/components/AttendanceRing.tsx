@@ -12,6 +12,10 @@ import Animated, {
   withTiming,
 } from 'react-native-reanimated';
 import Svg, { Circle, Line } from 'react-native-svg';
+import {
+  formatAttendancePercentage,
+  isAttendanceEligible,
+} from '@/database/calculations';
 import { Colors } from '@/theme/colors';
 import { Typography } from '@/theme/typography';
 
@@ -19,6 +23,8 @@ const AnimatedCircle = Animated.createAnimatedComponent(Circle);
 
 interface AttendanceRingProps {
   percentage: number;
+  attended?: number;
+  held?: number;
   size?: number;
   strokeWidth?: number;
   label?: string;
@@ -30,18 +36,30 @@ interface AttendanceRingProps {
  */
 export function AttendanceRing({
   percentage,
+  attended,
+  held,
   size = 180,
   strokeWidth = 12,
   label,
   sublabel,
 }: AttendanceRingProps) {
+  const hasCounts = attended !== undefined && held !== undefined;
+  const isZeroHeld = hasCounts && held === 0;
+  const isEligible = hasCounts
+    ? isAttendanceEligible(attended!, held!)
+    : percentage >= 75;
+
   const getColor = () => {
+    if (isZeroHeld) return Colors.dark.textMuted;
+    if (!isEligible) return Colors.danger;
     if (percentage >= 85) return Colors.success;
-    if (percentage >= 75) return Colors.amber;
-    return Colors.danger;
+    return Colors.amber;
   };
 
-  const displayPercentage = Math.min(100, Math.max(0, percentage));
+  const displayPercentage = isZeroHeld ? 0 : Math.min(100, Math.max(0, percentage));
+  const percentageLabel = hasCounts
+    ? formatAttendancePercentage(attended!, held!)
+    : `${percentage.toFixed(2)}%`;
   const color = getColor();
 
   const center = size / 2;
@@ -107,8 +125,14 @@ export function AttendanceRing({
       </Svg>
 
       <View style={[StyleSheet.absoluteFill, styles.centerContent]}>
-        <Text style={[styles.percentageText, { color }]}>
-          {Math.round(percentage)}%
+        <Text
+          style={[
+            isZeroHeld ? styles.noClassesText : styles.percentageText,
+            { color },
+          ]}
+          numberOfLines={2}
+        >
+          {percentageLabel}
         </Text>
         {label && <Text style={styles.label}>{label}</Text>}
         {sublabel && <Text style={styles.sublabel}>{sublabel}</Text>}
@@ -130,6 +154,12 @@ const styles = StyleSheet.create({
     fontSize: Typography.size['3xl'],
     fontWeight: Typography.weight.heavy,
     letterSpacing: Typography.letterSpacing.tight,
+  },
+  noClassesText: {
+    fontSize: Typography.size.md,
+    fontWeight: Typography.weight.bold,
+    textAlign: 'center',
+    paddingHorizontal: 16,
   },
   label: {
     fontSize: Typography.size.sm,

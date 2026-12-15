@@ -1,29 +1,89 @@
 /**
- * The 75 Project — Attendance Calculation Engine
- * Core 75% logic from SRS §3.1 and §4.4
+ * The 75 Project — Unified Attendance Calculation Engine
+ * Single calculation path for eligible scheduled occurrences, exceptions, exam exclusions,
+ * dated manual adjustments, legacy offsets, attendance logs, and 75% eligibility/rounding.
  */
 
 import type { SQLiteDatabase } from 'expo-sqlite';
-import type {
-  DailyException,
-  ExamPeriod,
-  ManualAdjustment,
-  ManualAdjustmentActionType,
-  TimetableSlotWithSubject,
+import {
+  getAllSlots,
+  getAllSubjects,
+  getExamPeriods,
+  getExceptionsBetween,
+  getManualAdjustments,
+  getPreferences,
+  type DailyException,
+  type ExamPeriod,
+  type ManualAdjustment,
+  type ManualAdjustmentActionType,
+  type Subject,
+  type TimetableSlotWithSubject,
 } from './queries';
-import { getManualAdjustments } from './queries';
-import { formatDate, getDayOfWeek, getWeekdaysBetween, parseDate } from '@/utils/dateHelpers';
+import {
+  formatDate,
+  getDayOfWeek,
+  getEffectiveEndDateStr,
+  parseDate,
+} from '@/utils/dateHelpers';
 
 // ============================================================
-// Types
+// Exact 75% Threshold & Display Formatting Helpers (A5)
+// ============================================================
+
+export function isAttendanceEligible(attended: number, held: number): boolean {
+  return held > 0 && 4 * attended >= 3 * held;
+}
+
+export function getDisplayPercentageNumber(attended: number, held: number): number | null {
+  if (held <= 0) return null;
+  const raw = (attended / held) * 100;
+  let rounded = Math.round(raw * 100) / 100;
+  // Never display >= 75.00% when integer eligibility 4 * attended >= 3 * held fails
+  if (!isAttendanceEligible(attended, held) && rounded >= 75) {
+    rounded = Math.floor(raw * 100) / 100;
+    if (rounded >= 75) rounded = 74.99;
+  }
+  return rounded;
+}
+
+export function formatAttendancePercentage(attended: number, held: number): string {
+  const num = getDisplayPercentageNumber(attended, held);
+  if (num === null) return 'No classes held';
+  return `${num.toFixed(2)}%`;
+}
+
+export function formatAttendanceCsvPercentage(attended: number, held: number): string {
+  const num = getDisplayPercentageNumber(attended, held);
+  if (num === null) return 'No classes held';
+  return num.toFixed(2);
+}
+
+// ============================================================
+// Safe-to-Skip / Recovery Formulas (Integer-Exact)
+// ============================================================
+
+export function calculateSafeBunks(attended: number, held: number): number {
+  if (held <= 0) return 0;
+  return Math.floor((4 * attended - 3 * held) / 3);
+}
+
+export function calculateClassesNeeded(attended: number, held: number): number {
+  if (held <= 0 || isAttendanceEligible(attended, held)) return 0;
+  return 3 * held - 4 * attended;
+}
+
+// ============================================================
+// Report & History Types
 // ============================================================
 
 export interface AggregateResult {
   totalHeld: number;
   totalAttended: number;
   percentage: number;
+  displayPercentage: string;
+  isEligible: boolean;
   safeBunks: number;
-  classesNeeded: number; // classes needed to reach 75% if below
+  classesNeeded: number;
 }
 
 export interface SubjectResult {
@@ -32,199 +92,426 @@ export interface SubjectResult {
   held: number;
   attended: number;
   percentage: number;
+  displayPercentage: string;
+  isEligible: boolean;
   safeBunks: number;
   classesNeeded: number;
+  datedHeldDelta?: number;
+  datedAttendedDelta?: number;
+  legacyHeldOffset?: number;
+  legacyAttendedOffset?: number;
 }
 
-// ============================================================
-// Safe-to-Skip Formula: ⌊attended / 0.75 - held⌋
-// If negative, it means you need that many classes to reach 75%
-// ============================================================
+export type ClassAttendanceStatus = 'attended' | 'absent' | 'cancelled';
 
-export function calculateSafeBunks(attended: number, held: number): number {
-  if (held === 0) return 0;
-  return Math.floor(attended / 0.75 - held);
+export interface ManualAdjustmentMeta {
+  status: ClassAttendanceStatus;
+  shortLabel: string;
+  description: string;
+  countsAsClassSession: boolean;
 }
 
-export function calculateClassesNeeded(attended: number, held: number): number {
-  if (held === 0) return 0;
-  const percentage = attended / held;
-  if (percentage >= 0.75) return 0;
-  // Need x more classes where (attended + x) / (held + x) >= 0.75
-  // attended + x >= 0.75 * (held + x)
-  // x - 0.75x >= 0.75*held - attended
-  // 0.25x >= 0.75*held - attended
-  // x >= (0.75*held - attended) / 0.25
-  return Math.ceil((0.75 * held - attended) / 0.25);
+export const MANUAL_ADJUSTMENT_META: Record<ManualAdjustmentActionType, ManualAdjustmentMeta> = {
+  add_held_attended: {
+    status: 'attended',
+    shortLabel: 'Extra · Attended',
+    description: 'Added Held (Attended)',
+    countsAsClassSession: true,
+  },
+  add_held_absent: {
+    status: 'absent',
+    shortLabel: 'Extra · Absent',
+    description: 'Added Held (Absent)',
+    countsAsClassSession: true,
+  },
+  remove_held_attended: {
+    status: 'cancelled',
+    shortLabel: 'Removed (Was Attended)',
+    description: 'Removed Held (Was Attended)',
+    countsAsClassSession: true,
+  },
+  remove_held_absent: {
+    status: 'cancelled',
+    shortLabel: 'Removed (Was Absent)',
+    description: 'Removed Held (Was Absent)',
+    countsAsClassSession: true,
+  },
+  add_attended: {
+    status: 'attended',
+    shortLabel: 'Correction (+1)',
+    description: 'Attendance Correction (+1)',
+    countsAsClassSession: false,
+  },
+  remove_attended: {
+    status: 'absent',
+    shortLabel: 'Correction (-1)',
+    description: 'Attendance Correction (-1)',
+    countsAsClassSession: false,
+  },
+};
+
+export interface SubjectClassEntry {
+  date: string;
+  dayOfWeek: string;
+  periodNum: number;
+  endPeriodNum?: number | null;
+  startTime?: string;
+  endTime?: string;
+  status: ClassAttendanceStatus;
+  source?: 'scheduled' | 'manual';
+  countsAsClassSession?: boolean;
+  adjustmentId?: number;
+  heldDelta?: number;
+  attendedDelta?: number;
+  actionType?: ManualAdjustmentActionType;
+  actionLabel?: string;
+  note?: string | null;
 }
 
-// ============================================================
-// Aggregate Calculation
-// ============================================================
-
-export async function calculateAggregate(
-  db: SQLiteDatabase,
-  semesterStart: string
-): Promise<AggregateResult> {
-  const today = formatDate(new Date());
-
-  // Get all slots to understand weekly schedule
-  const allSlots = await db.getAllAsync<TimetableSlotWithSubject>(
-    `SELECT ts.*, s.name as subject_name, s.type as subject_type
-     FROM TimetableSlots ts
-     JOIN Subjects s ON ts.subject_id = s.id;`
-  );
-
-  if (allSlots.length === 0) {
-    const offsets = await db.getFirstAsync<{ h: number; a: number }>(
-      'SELECT SUM(manual_held_offset) as h, SUM(manual_attended_offset) as a FROM Subjects;'
-    );
-    const manualHeld = offsets?.h || 0;
-    const manualAttended = offsets?.a || 0;
-    const percentage = manualHeld > 0 ? (manualAttended / manualHeld) * 100 : 100;
-    return {
-      totalHeld: manualHeld,
-      totalAttended: manualAttended,
-      percentage,
-      safeBunks: calculateSafeBunks(manualAttended, manualHeld),
-      classesNeeded: calculateClassesNeeded(manualAttended, manualHeld),
-    };
-  }
-
-  // Count slots per day of week
-  const slotsPerDay: Record<string, number> = {};
-  for (const slot of allSlots) {
-    slotsPerDay[slot.day_of_week] = (slotsPerDay[slot.day_of_week] || 0) + 1;
-  }
-
-  // Fetch exam periods
-  const examPeriods = await db.getAllAsync<ExamPeriod>('SELECT * FROM ExamPeriods;');
-  const excludeRanges = examPeriods.map(ep => ({
-    start: parseDate(ep.start_date),
-    end: parseDate(ep.end_date)
-  }));
-
-  // Calculate total held periods from semester start to today
-  const daysBetween = getWeekdaysBetween(parseDate(semesterStart), parseDate(today), excludeRanges);
-  let totalHeld = 0;
-  for (const [day, count] of Object.entries(daysBetween)) {
-    totalHeld += (slotsPerDay[day] || 0) * count;
-  }
-
-  // Subtract cancellations, count absences
-  const exceptions = await db.getAllAsync<DailyException>(
-    'SELECT * FROM DailyExceptions WHERE date >= ? AND date <= ?;',
-    [semesterStart, today]
-  );
-
-  let cancellations = 0;
-  let absences = 0;
-  for (const ex of exceptions) {
-    if (ex.status === 'cancelled') cancellations++;
-    if (ex.status === 'absent') absences++;
-  }
-
-  // Get manual offsets
-  const offsets = await db.getFirstAsync<{ h: number; a: number }>(
-    'SELECT SUM(manual_held_offset) as h, SUM(manual_attended_offset) as a FROM Subjects;'
-  );
-  const manualHeld = offsets?.h || 0;
-  const manualAttended = offsets?.a || 0;
-
-  totalHeld = totalHeld - cancellations + manualHeld;
-  const totalAttended = totalHeld - manualHeld - absences + manualAttended;
-  const percentage = totalHeld > 0 ? (totalAttended / totalHeld) * 100 : 100;
-  const safeBunks = calculateSafeBunks(totalAttended, totalHeld);
-  const classesNeeded = calculateClassesNeeded(totalAttended, totalHeld);
-
-  return { totalHeld, totalAttended, percentage, safeBunks, classesNeeded };
+export interface ScheduleSlotInput {
+  subject_id: number;
+  day_of_week: string;
+  period_num: number;
+  end_period_num?: number | null;
+  start_time?: string;
+  end_time?: string;
+  effective_from?: string | null;
+  effective_to?: string | null;
 }
 
-// ============================================================
-// Per-Subject Calculation
-// ============================================================
+export interface ComputeAttendanceInput {
+  semesterStart: string;
+  semesterEnd?: string | null;
+  todayStr?: string;
+  subjects: Subject[];
+  slots: ScheduleSlotInput[];
+  exceptions: DailyException[];
+  examPeriods: ExamPeriod[];
+  manualAdjustments: ManualAdjustment[];
+}
 
-export async function calculatePerSubject(
-  db: SQLiteDatabase,
-  semesterStart: string
-): Promise<SubjectResult[]> {
-  const today = formatDate(new Date());
+export interface AttendanceReport {
+  effectiveStart: string;
+  effectiveEnd: string;
+  windowValid: boolean;
+  aggregate: AggregateResult;
+  subjectResults: SubjectResult[];
+  historyBySubject: Record<number, SubjectClassEntry[]>;
+}
 
-  // Get all subjects
-  const subjects = await db.getAllAsync<{ id: number; name: string; manual_held_offset: number; manual_attended_offset: number }>(
-    'SELECT id, name, manual_held_offset, manual_attended_offset FROM Subjects ORDER BY name;'
-  );
+/**
+ * Single pure calculation path producing per-subject stats, aggregate totals (sum of subjects),
+ * and chronological attendance history from eligible scheduled dates, exam exclusions,
+ * matching exceptions, eligible dated adjustments, and legacy undated offsets.
+ */
+export function computeAttendanceReport({
+  semesterStart,
+  semesterEnd = '',
+  todayStr = formatDate(new Date()),
+  subjects,
+  slots,
+  exceptions,
+  examPeriods,
+  manualAdjustments,
+}: ComputeAttendanceInput): AttendanceReport {
+  const startStr = semesterStart?.trim() || '';
+  const effectiveEnd = getEffectiveEndDateStr(semesterEnd, todayStr);
 
-  if (subjects.length === 0) return [];
+  const startDate = startStr ? parseDate(startStr) : null;
+  const endDate = parseDate(effectiveEnd);
+  const windowValid =
+    Boolean(startStr) &&
+    startDate !== null &&
+    !isNaN(startDate.getTime()) &&
+    !isNaN(endDate.getTime()) &&
+    startStr <= effectiveEnd;
 
-  // Get slots grouped by subject
-  const allSlots = await db.getAllAsync<{ subject_id: number; day_of_week: string }>(
-    'SELECT subject_id, day_of_week FROM TimetableSlots;'
-  );
+  const subjectById = new Map(subjects.map((s) => [s.id, s]));
+  const accumulators = new Map<
+    number,
+    {
+      rawHeld: number;
+      rawAttended: number;
+      datedHeldDelta: number;
+      datedAttendedDelta: number;
+    }
+  >();
 
-  // Count slots per subject per day
-  const subjectDaySlots: Record<number, Record<string, number>> = {};
-  for (const slot of allSlots) {
-    if (!subjectDaySlots[slot.subject_id]) subjectDaySlots[slot.subject_id] = {};
-    subjectDaySlots[slot.subject_id][slot.day_of_week] =
-      (subjectDaySlots[slot.subject_id][slot.day_of_week] || 0) + 1;
-  }
-
-  // Fetch exam periods
-  const examPeriods = await db.getAllAsync<ExamPeriod>('SELECT * FROM ExamPeriods;');
-  const excludeRanges = examPeriods.map(ep => ({
-    start: parseDate(ep.start_date),
-    end: parseDate(ep.end_date)
-  }));
-
-  // Day counts
-  const daysBetween = getWeekdaysBetween(parseDate(semesterStart), parseDate(today), excludeRanges);
-
-  // Get all exceptions
-  const exceptions = await db.getAllAsync<DailyException>(
-    'SELECT * FROM DailyExceptions WHERE date >= ? AND date <= ?;',
-    [semesterStart, today]
-  );
-
-  // Group exceptions by subject
-  const exBySubject: Record<number, { absences: number; cancellations: number }> = {};
-  for (const ex of exceptions) {
-    if (!exBySubject[ex.subject_id]) exBySubject[ex.subject_id] = { absences: 0, cancellations: 0 };
-    if (ex.status === 'absent') exBySubject[ex.subject_id].absences++;
-    if (ex.status === 'cancelled') exBySubject[ex.subject_id].cancellations++;
-  }
-
-  // Calculate per subject
-  const results: SubjectResult[] = [];
   for (const subject of subjects) {
-    const daySlots = subjectDaySlots[subject.id] || {};
-    let held = 0;
-    for (const [day, count] of Object.entries(daysBetween)) {
-      held += (daySlots[day] || 0) * count;
+    accumulators.set(subject.id, {
+      rawHeld: subject.manual_held_offset,
+      rawAttended: subject.manual_attended_offset,
+      datedHeldDelta: 0,
+      datedAttendedDelta: 0,
+    });
+  }
+
+  const historyBySubject: Record<number, SubjectClassEntry[]> = {};
+
+  if (windowValid && startDate) {
+    startDate.setHours(0, 0, 0, 0);
+    endDate.setHours(0, 0, 0, 0);
+
+    const slotsByDay: Record<string, ScheduleSlotInput[]> = {};
+    for (const slot of slots) {
+      if (!slotsByDay[slot.day_of_week]) slotsByDay[slot.day_of_week] = [];
+      slotsByDay[slot.day_of_week].push(slot);
+    }
+    for (const daySlots of Object.values(slotsByDay)) {
+      daySlots.sort((a, b) => a.period_num - b.period_num);
     }
 
-    const subEx = exBySubject[subject.id] || { absences: 0, cancellations: 0 };
-    held = held - subEx.cancellations + subject.manual_held_offset;
-    const attended = held - subject.manual_held_offset - subEx.absences + subject.manual_attended_offset;
-    const percentage = held > 0 ? (attended / held) * 100 : 100;
-    const safeBunks = calculateSafeBunks(attended, held);
-    const classesNeeded = calculateClassesNeeded(attended, held);
+    const exceptionMap = new Map<string, DailyException['status']>();
+    for (const ex of exceptions) {
+      exceptionMap.set(`${ex.date}|${ex.period_num}|${ex.subject_id}`, ex.status);
+    }
 
-    results.push({
+    const current = new Date(endDate);
+    while (current >= startDate) {
+      const dateStr = formatDate(current);
+      const dayOfWeek = getDayOfWeek(current);
+      const isExamDay = examPeriods.some(
+        (ep) => dateStr >= ep.start_date && dateStr <= ep.end_date
+      );
+
+      if (dayOfWeek !== 'Sunday' && !isExamDay) {
+        const daySlots = slotsByDay[dayOfWeek] ?? [];
+        const seenPeriods = new Set<number>();
+
+        for (const slot of daySlots) {
+          if (slot.effective_from && dateStr < slot.effective_from) continue;
+          if (slot.effective_to && dateStr > slot.effective_to) continue;
+          if (!subjectById.has(slot.subject_id)) continue;
+          // Defend against pre-cleanup duplicate period rows on the same date
+          if (seenPeriods.has(slot.period_num)) continue;
+          seenPeriods.add(slot.period_num);
+
+          const exStatus = exceptionMap.get(`${dateStr}|${slot.period_num}|${slot.subject_id}`);
+          const status: ClassAttendanceStatus = exStatus ?? 'attended';
+          const acc = accumulators.get(slot.subject_id)!;
+
+          if (status === 'attended') {
+            acc.rawHeld += 1;
+            acc.rawAttended += 1;
+          } else if (status === 'absent') {
+            acc.rawHeld += 1;
+          }
+          // 'cancelled' contributes 0 to both held and attended
+
+          if (!historyBySubject[slot.subject_id]) {
+            historyBySubject[slot.subject_id] = [];
+          }
+          historyBySubject[slot.subject_id].push({
+            date: dateStr,
+            dayOfWeek,
+            periodNum: slot.period_num,
+            endPeriodNum: slot.end_period_num ?? null,
+            startTime: slot.start_time,
+            endTime: slot.end_time,
+            status,
+            source: 'scheduled',
+            countsAsClassSession: true,
+          });
+        }
+      }
+
+      current.setDate(current.getDate() - 1);
+    }
+
+    // Apply eligible dated manual adjustments within [startStr, effectiveEnd]
+    for (const adj of manualAdjustments) {
+      if (adj.date < startStr || adj.date > effectiveEnd) continue;
+      const parsedAdj = parseDate(adj.date);
+      if (isNaN(parsedAdj.getTime())) continue;
+      const acc = accumulators.get(adj.subject_id);
+      if (!acc) continue;
+
+      const meta = MANUAL_ADJUSTMENT_META[adj.action_type];
+      acc.rawHeld += adj.held_delta;
+      acc.rawAttended += adj.attended_delta;
+      acc.datedHeldDelta += adj.held_delta;
+      acc.datedAttendedDelta += adj.attended_delta;
+
+      if (!historyBySubject[adj.subject_id]) {
+        historyBySubject[adj.subject_id] = [];
+      }
+      historyBySubject[adj.subject_id].push({
+        date: adj.date,
+        dayOfWeek: getDayOfWeek(parsedAdj),
+        periodNum: 0,
+        status: meta.status,
+        source: 'manual',
+        countsAsClassSession: meta.countsAsClassSession,
+        adjustmentId: adj.id,
+        heldDelta: adj.held_delta,
+        attendedDelta: adj.attended_delta,
+        actionType: adj.action_type,
+        actionLabel: meta.description,
+        note: adj.note,
+      });
+    }
+  }
+
+  for (const entries of Object.values(historyBySubject)) {
+    entries.sort((a, b) => {
+      if (a.date !== b.date) return b.date.localeCompare(a.date);
+      const aManual = a.source === 'manual';
+      const bManual = b.source === 'manual';
+      if (aManual !== bManual) return aManual ? 1 : -1;
+      if (aManual && bManual) return (b.adjustmentId ?? 0) - (a.adjustmentId ?? 0);
+      return a.periodNum - b.periodNum;
+    });
+  }
+
+  const subjectResults: SubjectResult[] = [];
+  for (const subject of subjects) {
+    const acc = accumulators.get(subject.id)!;
+    const held = Math.max(0, acc.rawHeld);
+    const attended = Math.max(0, Math.min(held, acc.rawAttended));
+    const percentage = held > 0 ? (attended / held) * 100 : 0;
+    const isEligible = isAttendanceEligible(attended, held);
+
+    subjectResults.push({
       subjectId: subject.id,
       subjectName: subject.name,
       held,
       attended,
       percentage,
-      safeBunks,
-      classesNeeded,
+      displayPercentage: formatAttendancePercentage(attended, held),
+      isEligible,
+      safeBunks: calculateSafeBunks(attended, held),
+      classesNeeded: calculateClassesNeeded(attended, held),
+      datedHeldDelta: acc.datedHeldDelta,
+      datedAttendedDelta: acc.datedAttendedDelta,
+      legacyHeldOffset: subject.manual_held_offset,
+      legacyAttendedOffset: subject.manual_attended_offset,
     });
   }
 
-  // Sort by danger (lowest percentage first)
-  results.sort((a, b) => a.percentage - b.percentage);
+  // Lowest attendance / non-eligible first, keeping 0-held subjects cleanly sorted at the end
+  subjectResults.sort((a, b) => {
+    if (a.held === 0 && b.held > 0) return 1;
+    if (b.held === 0 && a.held > 0) return -1;
+    return a.percentage - b.percentage;
+  });
 
-  return results;
+  const totalHeld = subjectResults.reduce((sum, s) => sum + s.held, 0);
+  const totalAttended = subjectResults.reduce((sum, s) => sum + s.attended, 0);
+  const aggPct = totalHeld > 0 ? (totalAttended / totalHeld) * 100 : 0;
+
+  const aggregate: AggregateResult = {
+    totalHeld,
+    totalAttended,
+    percentage: aggPct,
+    displayPercentage: formatAttendancePercentage(totalAttended, totalHeld),
+    isEligible: isAttendanceEligible(totalAttended, totalHeld),
+    safeBunks: calculateSafeBunks(totalAttended, totalHeld),
+    classesNeeded: calculateClassesNeeded(totalAttended, totalHeld),
+  };
+
+  return {
+    effectiveStart: startStr,
+    effectiveEnd,
+    windowValid,
+    aggregate,
+    subjectResults,
+    historyBySubject,
+  };
+}
+
+// ============================================================
+// Database-Backed Report Loaders
+// ============================================================
+
+export async function loadAttendanceReport(
+  db: SQLiteDatabase,
+  semesterStartOverride?: string
+): Promise<AttendanceReport> {
+  const today = formatDate(new Date());
+  const [prefs, subjects, slots, examPeriods, manualAdjustments, exceptions] = await Promise.all([
+    getPreferences(db),
+    getAllSubjects(db),
+    getAllSlots(db),
+    getExamPeriods(db),
+    getManualAdjustments(db),
+    getExceptionsBetween(db, '0000-01-01', '9999-12-31'),
+  ]);
+
+  const semesterStart =
+    semesterStartOverride !== undefined ? semesterStartOverride : prefs.semester_start;
+
+  return computeAttendanceReport({
+    semesterStart,
+    semesterEnd: prefs.semester_end,
+    todayStr: today,
+    subjects,
+    slots,
+    exceptions,
+    examPeriods,
+    manualAdjustments,
+  });
+}
+
+export async function calculateAggregate(
+  db: SQLiteDatabase,
+  semesterStartOverride?: string
+): Promise<AggregateResult> {
+  const report = await loadAttendanceReport(db, semesterStartOverride);
+  return report.aggregate;
+}
+
+export async function calculatePerSubject(
+  db: SQLiteDatabase,
+  semesterStartOverride?: string
+): Promise<SubjectResult[]> {
+  const report = await loadAttendanceReport(db, semesterStartOverride);
+  return report.subjectResults;
+}
+
+export async function getSubjectAttendanceHistory(
+  db: SQLiteDatabase,
+  semesterStartOverride?: string
+): Promise<Record<number, SubjectClassEntry[]>> {
+  const report = await loadAttendanceReport(db, semesterStartOverride);
+  return report.historyBySubject;
+}
+
+/**
+ * Builds day-by-day class attendance entries per subject for direct unit callers.
+ */
+export function buildSubjectAttendanceHistory(
+  semesterStart: string,
+  slots: ScheduleSlotInput[],
+  exceptions: DailyException[],
+  examPeriods: ExamPeriod[],
+  todayStr: string = formatDate(new Date()),
+  manualAdjustments: ManualAdjustment[] = [],
+  semesterEnd: string = ''
+): Record<number, SubjectClassEntry[]> {
+  const subjectIds = new Set<number>();
+  for (const s of slots) subjectIds.add(s.subject_id);
+  for (const a of manualAdjustments) subjectIds.add(a.subject_id);
+
+  const syntheticSubjects: Subject[] = Array.from(subjectIds).map((id) => ({
+    id,
+    name: `Subject ${id}`,
+    type: 'theory',
+    manual_held_offset: 0,
+    manual_attended_offset: 0,
+  }));
+
+  const report = computeAttendanceReport({
+    semesterStart,
+    semesterEnd,
+    todayStr,
+    subjects: syntheticSubjects,
+    slots,
+    exceptions,
+    examPeriods,
+    manualAdjustments,
+  });
+
+  return report.historyBySubject;
 }
 
 // ============================================================
@@ -243,252 +530,32 @@ export async function getTodayStats(
   dayOfWeek: string,
   todayDate: string
 ): Promise<TodayStats> {
-  const slots = await db.getAllAsync<{ id: number }>(
-    'SELECT id FROM TimetableSlots WHERE day_of_week = ?;',
-    [dayOfWeek]
-  );
-
-  const exceptions = await db.getAllAsync<DailyException>(
-    'SELECT * FROM DailyExceptions WHERE date = ?;',
-    [todayDate]
-  );
-
-  let absent = 0;
-  let cancelled = 0;
-  for (const ex of exceptions) {
-    if (ex.status === 'absent') absent++;
-    if (ex.status === 'cancelled') cancelled++;
-  }
-
-  const totalClasses = slots.length;
-  const attended = totalClasses - absent - cancelled;
-
-  return { totalClasses, attended, absent, cancelled };
-}
-
-// ============================================================
-// Per-Subject Attendance History
-// ============================================================
-
-export type ClassAttendanceStatus = 'attended' | 'absent' | 'cancelled';
-
-export interface ManualAdjustmentMeta {
-  status: ClassAttendanceStatus;
-  shortLabel: string;
-  description: string;
-}
-
-export const MANUAL_ADJUSTMENT_META: Record<ManualAdjustmentActionType, ManualAdjustmentMeta> = {
-  add_held_attended: {
-    status: 'attended',
-    shortLabel: 'Extra · Attended',
-    description: 'Added Held (Attended)',
-  },
-  add_held_absent: {
-    status: 'absent',
-    shortLabel: 'Extra · Absent',
-    description: 'Added Held (Absent)',
-  },
-  remove_held_attended: {
-    status: 'cancelled',
-    shortLabel: 'Removed (Was Attended)',
-    description: 'Removed Held (Was Attended)',
-  },
-  remove_held_absent: {
-    status: 'cancelled',
-    shortLabel: 'Removed (Was Absent)',
-    description: 'Removed Held (Was Absent)',
-  },
-  add_attended: {
-    status: 'attended',
-    shortLabel: '+1 Attended',
-    description: 'Added Attended',
-  },
-  remove_attended: {
-    status: 'absent',
-    shortLabel: '-1 Attended',
-    description: 'Removed Attended',
-  },
-};
-
-export interface SubjectClassEntry {
-  date: string;
-  dayOfWeek: string;
-  periodNum: number;
-  startTime?: string;
-  endTime?: string;
-  status: ClassAttendanceStatus;
-  source?: 'scheduled' | 'manual';
-  adjustmentId?: number;
-  heldDelta?: number;
-  attendedDelta?: number;
-  actionType?: ManualAdjustmentActionType;
-  actionLabel?: string;
-  note?: string | null;
-}
-
-export interface ScheduleSlotInput {
-  subject_id: number;
-  day_of_week: string;
-  period_num: number;
-  start_time?: string;
-  end_time?: string;
-}
-
-const MAX_HISTORY_DAYS = 1000;
-
-/**
- * Builds day-by-day class attendance entries per subject from semesterStart up to todayStr
- * (excluding Sundays and exam periods), merged with any dated manual adjustments.
- */
-export function buildSubjectAttendanceHistory(
-  semesterStart: string,
-  slots: ScheduleSlotInput[],
-  exceptions: DailyException[],
-  examPeriods: ExamPeriod[],
-  todayStr: string = formatDate(new Date()),
-  manualAdjustments: ManualAdjustment[] = []
-): Record<number, SubjectClassEntry[]> {
-  const historyBySubject: Record<number, SubjectClassEntry[]> = {};
-
-  if (semesterStart && slots.length > 0) {
-    const start = parseDate(semesterStart);
-    const end = parseDate(todayStr);
-    if (!isNaN(start.getTime()) && !isNaN(end.getTime())) {
-      start.setHours(0, 0, 0, 0);
-      end.setHours(0, 0, 0, 0);
-
-      if (start <= end) {
-        const slotsByDay: Record<string, ScheduleSlotInput[]> = {};
-        for (const slot of slots) {
-          if (!slotsByDay[slot.day_of_week]) slotsByDay[slot.day_of_week] = [];
-          slotsByDay[slot.day_of_week].push(slot);
-        }
-        for (const daySlots of Object.values(slotsByDay)) {
-          daySlots.sort((a, b) => a.period_num - b.period_num);
-        }
-
-        const exceptionMap = new Map<string, DailyException['status']>();
-        for (const ex of exceptions) {
-          exceptionMap.set(`${ex.date}|${ex.period_num}|${ex.subject_id}`, ex.status);
-        }
-
-        const normalizedExams = examPeriods.map((ep) => {
-          const s = parseDate(ep.start_date);
-          s.setHours(0, 0, 0, 0);
-          const e = parseDate(ep.end_date);
-          e.setHours(0, 0, 0, 0);
-          return { start: s, end: e };
-        });
-
-        const current = new Date(end);
-        let steps = 0;
-
-        while (current >= start && steps < MAX_HISTORY_DAYS) {
-          steps++;
-          const dayOfWeek = getDayOfWeek(current);
-          const isExamDay = normalizedExams.some(
-            (ex) => current >= ex.start && current <= ex.end
-          );
-
-          if (dayOfWeek !== 'Sunday' && !isExamDay) {
-            const daySlots = slotsByDay[dayOfWeek];
-            if (daySlots && daySlots.length > 0) {
-              const dateStr = formatDate(current);
-              for (const slot of daySlots) {
-                const exStatus = exceptionMap.get(`${dateStr}|${slot.period_num}|${slot.subject_id}`);
-                const status: ClassAttendanceStatus = exStatus ?? 'attended';
-                if (!historyBySubject[slot.subject_id]) {
-                  historyBySubject[slot.subject_id] = [];
-                }
-                historyBySubject[slot.subject_id].push({
-                  date: dateStr,
-                  dayOfWeek,
-                  periodNum: slot.period_num,
-                  startTime: slot.start_time,
-                  endTime: slot.end_time,
-                  status,
-                });
-              }
-            }
-          }
-
-          current.setDate(current.getDate() - 1);
-        }
-      }
-    }
-  }
-
-  for (const adj of manualAdjustments) {
-    const adjDate = parseDate(adj.date);
-    if (isNaN(adjDate.getTime())) continue;
-    const meta = MANUAL_ADJUSTMENT_META[adj.action_type];
-    if (!historyBySubject[adj.subject_id]) {
-      historyBySubject[adj.subject_id] = [];
-    }
-    historyBySubject[adj.subject_id].push({
-      date: adj.date,
-      dayOfWeek: getDayOfWeek(adjDate),
-      periodNum: 0,
-      status: meta.status,
-      source: 'manual',
-      adjustmentId: adj.id,
-      heldDelta: adj.held_delta,
-      attendedDelta: adj.attended_delta,
-      actionType: adj.action_type,
-      actionLabel: meta.description,
-      note: adj.note,
-    });
-  }
-
-  for (const entries of Object.values(historyBySubject)) {
-    entries.sort((a, b) => {
-      if (a.date !== b.date) return b.date.localeCompare(a.date);
-      const aManual = a.source === 'manual';
-      const bManual = b.source === 'manual';
-      if (aManual !== bManual) return aManual ? 1 : -1;
-      if (aManual && bManual) return (b.adjustmentId ?? 0) - (a.adjustmentId ?? 0);
-      return a.periodNum - b.periodNum;
-    });
-  }
-
-  return historyBySubject;
-}
-
-/**
- * Fetches scheduled slots, exam periods, exceptions, and manual adjustments for per-subject class logs.
- */
-export async function getSubjectAttendanceHistory(
-  db: SQLiteDatabase,
-  semesterStart: string
-): Promise<Record<number, SubjectClassEntry[]>> {
-  const today = formatDate(new Date());
-  const manualAdjustments = await getManualAdjustments(db);
-
-  if (!semesterStart) {
-    return buildSubjectAttendanceHistory('', [], [], [], today, manualAdjustments);
-  }
-
-  const [slots, examPeriods, exceptions] = await Promise.all([
-    db.getAllAsync<ScheduleSlotInput>(
-      `SELECT ts.subject_id, ts.day_of_week, ts.period_num, pt.start_time, pt.end_time
+  const [slots, exceptions] = await Promise.all([
+    db.getAllAsync<TimetableSlotWithSubject>(
+      `SELECT ts.*, '' as subject_name, 'theory' as subject_type
        FROM TimetableSlots ts
-       LEFT JOIN PeriodTimings pt ON ts.period_num = pt.period_num
-       ORDER BY ts.period_num ASC;`
+       WHERE ts.day_of_week = ?
+         AND (ts.effective_from IS NULL OR ts.effective_from <= ?)
+         AND (ts.effective_to IS NULL OR ts.effective_to >= ?);`,
+      [dayOfWeek, todayDate, todayDate]
     ),
-    db.getAllAsync<ExamPeriod>('SELECT * FROM ExamPeriods;'),
-    db.getAllAsync<DailyException>(
-      'SELECT * FROM DailyExceptions WHERE date >= ? AND date <= ?;',
-      [semesterStart, today]
-    ),
+    db.getAllAsync<DailyException>('SELECT * FROM DailyExceptions WHERE date = ?;', [todayDate]),
   ]);
 
-  return buildSubjectAttendanceHistory(
-    semesterStart,
-    slots,
-    exceptions,
-    examPeriods,
-    today,
-    manualAdjustments
-  );
+  const exceptionMap = new Map<string, DailyException['status']>();
+  for (const ex of exceptions) {
+    exceptionMap.set(`${ex.period_num}|${ex.subject_id}`, ex.status);
+  }
+
+  let attended = 0;
+  let absent = 0;
+  let cancelled = 0;
+  for (const slot of slots) {
+    const status = exceptionMap.get(`${slot.period_num}|${slot.subject_id}`);
+    if (status === 'absent') absent++;
+    else if (status === 'cancelled') cancelled++;
+    else attended++;
+  }
+
+  return { totalClasses: slots.length, attended, absent, cancelled };
 }

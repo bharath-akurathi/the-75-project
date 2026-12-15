@@ -19,6 +19,7 @@ import { useSQLiteContext } from 'expo-sqlite';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import * as Haptics from 'expo-haptics';
 import { bulkInsertPeriodTimings } from '@/database/queries';
+import { validatePeriodTimings } from '@/utils/dateHelpers';
 import { Colors } from '@/theme/colors';
 import { Typography } from '@/theme/typography';
 import { Spacing, BorderRadius } from '@/theme/spacing';
@@ -69,12 +70,10 @@ export default function PeriodsScreen() {
   };
 
   const handleContinue = async () => {
-    // Validate
-    for (const p of periods) {
-      if (!p.start_time || !p.end_time) {
-        Alert.alert('Incomplete', `Please fill in all times for Period ${p.period_num}.`);
-        return;
-      }
+    const validation = validatePeriodTimings(periods);
+    if (!validation.valid) {
+      Alert.alert('Invalid Period Timing', validation.error || 'Please check period times.');
+      return;
     }
 
     await bulkInsertPeriodTimings(db, periods);

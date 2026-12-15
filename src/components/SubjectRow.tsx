@@ -6,6 +6,10 @@
 import React from 'react';
 import { View, Text, StyleSheet, TouchableOpacity } from 'react-native';
 import Ionicons from '@expo/vector-icons/Ionicons';
+import {
+  formatAttendancePercentage,
+  isAttendanceEligible,
+} from '@/database/calculations';
 import { Colors } from '@/theme/colors';
 import { Typography } from '@/theme/typography';
 import { Spacing, BorderRadius } from '@/theme/spacing';
@@ -32,23 +36,30 @@ export function SubjectRow({
   attended,
   onPress,
 }: SubjectRowProps) {
+  const isZeroHeld = held <= 0;
+  const isEligible = isAttendanceEligible(attended, held);
+
   const getColor = () => {
+    if (isZeroHeld) return Colors.dark.textMuted;
+    if (!isEligible) return Colors.danger;
     if (percentage >= 85) return Colors.success;
-    if (percentage >= 75) return Colors.amber;
-    return Colors.danger;
+    return Colors.amber;
   };
 
   const color = getColor();
-  const barWidth = Math.min(100, Math.max(0, percentage));
-  const isInDanger = percentage < 75;
-  const isSafe = safeBunks > 0;
+  const barWidth = isZeroHeld ? 0 : Math.min(100, Math.max(0, percentage));
+  const isInDanger = held > 0 && !isEligible;
+  const isSafe = held > 0 && isEligible && safeBunks > 0;
+  const percentageLabel = formatAttendancePercentage(attended, held);
 
   const content = (
     <>
       <View style={styles.header}>
         <Text style={styles.subjectName} numberOfLines={1}>{subjectName}</Text>
         <View style={styles.percentageContainer}>
-          <Text style={[styles.percentage, { color }]}>{Math.round(percentage)}%</Text>
+          <Text style={[isZeroHeld ? styles.zeroPercentage : styles.percentage, { color }]}>
+            {percentageLabel}
+          </Text>
           {onPress && (
             <Ionicons name="chevron-forward" size={16} color={Colors.dark.textMuted} />
           )}
@@ -66,7 +77,11 @@ export function SubjectRow({
       <View style={styles.statsRow}>
         <Text style={styles.statsText}>{attended}/{held} attended</Text>
         <View style={styles.bunkInfo}>
-          {isSafe ? (
+          {isZeroHeld ? (
+            <Text style={[styles.bunkText, { color: Colors.dark.textMuted }]}>
+              No classes held
+            </Text>
+          ) : isSafe ? (
             <>
               <Ionicons name="shield-checkmark" size={13} color={Colors.success} />
               <Text style={[styles.bunkText, { color: Colors.success }]}>
@@ -134,6 +149,10 @@ const styles = StyleSheet.create({
   percentage: {
     fontSize: Typography.size.lg,
     fontWeight: Typography.weight.bold,
+  },
+  zeroPercentage: {
+    fontSize: Typography.size.xs,
+    fontWeight: Typography.weight.semibold,
   },
   barContainer: {
     height: 6,

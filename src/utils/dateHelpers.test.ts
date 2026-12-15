@@ -7,6 +7,7 @@ import {
   getDatesFromStart,
   getWeekdaysBetween,
   isToday,
+  validatePeriodTimings,
 } from './dateHelpers';
 
 describe('dateHelpers', () => {
@@ -82,7 +83,7 @@ describe('dateHelpers', () => {
       expect(isToday(new Date(2020, 0, 1))).toBe(false);
     });
 
-    it('builds inclusive date list from start date up to today', () => {
+    it('builds inclusive date list capped at semesterEnd and beyond 365 days', () => {
       expect(getDatesFromStart('')).toEqual([]);
 
       const yesterday = new Date();
@@ -91,6 +92,45 @@ describe('dateHelpers', () => {
       expect(dates).toHaveLength(2);
       expect(formatDate(dates[0])).toBe(formatDate(yesterday));
       expect(isToday(dates[1])).toBe(true);
+
+      const capped = getDatesFromStart('2026-12-09', '2026-12-15', '2026-12-16');
+      expect(capped.map(formatDate)).toEqual([
+        '2026-12-09',
+        '2026-12-10',
+        '2026-12-11',
+        '2026-12-12',
+        '2026-12-13',
+        '2026-12-14',
+        '2026-12-15',
+      ]);
+
+      const multiYear = getDatesFromStart('2025-01-01', '', '2026-12-16');
+      expect(multiYear.length).toBeGreaterThan(700);
+    });
+
+    it('validates period timings rejecting invalid times, reversed bounds, and overlaps', () => {
+      expect(validatePeriodTimings([]).valid).toBe(false);
+      expect(
+        validatePeriodTimings([{ period_num: 1, start_time: '09:', end_time: '10:00' }]).valid
+      ).toBe(false);
+      expect(
+        validatePeriodTimings([{ period_num: 1, start_time: '29:90', end_time: '10:00' }]).valid
+      ).toBe(false);
+      expect(
+        validatePeriodTimings([{ period_num: 1, start_time: '11:00', end_time: '10:00' }]).valid
+      ).toBe(false);
+      expect(
+        validatePeriodTimings([
+          { period_num: 1, start_time: '10:00', end_time: '11:30' },
+          { period_num: 2, start_time: '11:00', end_time: '12:00' },
+        ]).error
+      ).toContain('overlap');
+      expect(
+        validatePeriodTimings([
+          { period_num: 1, start_time: '10:00', end_time: '11:30' },
+          { period_num: 2, start_time: '11:30', end_time: '13:00' },
+        ]).valid
+      ).toBe(true);
     });
   });
 });

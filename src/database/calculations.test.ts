@@ -94,15 +94,15 @@ describe('calculations', () => {
 
       // Subject 1: Mon Dec 14 (P1 attended, P3 absent), Thu Dec 10 skipped (exam), Mon Dec 7 (P1 cancelled, P3 attended)
       expect(history[1]).toEqual([
-        { date: '2026-12-14', dayOfWeek: 'Monday', periodNum: 1, startTime: '10:00', endTime: '11:30', status: 'attended' },
-        { date: '2026-12-14', dayOfWeek: 'Monday', periodNum: 3, startTime: '14:00', endTime: '15:30', status: 'absent' },
-        { date: '2026-12-07', dayOfWeek: 'Monday', periodNum: 1, startTime: '10:00', endTime: '11:30', status: 'cancelled' },
-        { date: '2026-12-07', dayOfWeek: 'Monday', periodNum: 3, startTime: '14:00', endTime: '15:30', status: 'attended' },
+        { date: '2026-12-14', dayOfWeek: 'Monday', periodNum: 1, endPeriodNum: null, startTime: '10:00', endTime: '11:30', status: 'attended', source: 'scheduled', countsAsClassSession: true },
+        { date: '2026-12-14', dayOfWeek: 'Monday', periodNum: 3, endPeriodNum: null, startTime: '14:00', endTime: '15:30', status: 'absent', source: 'scheduled', countsAsClassSession: true },
+        { date: '2026-12-07', dayOfWeek: 'Monday', periodNum: 1, endPeriodNum: null, startTime: '10:00', endTime: '11:30', status: 'cancelled', source: 'scheduled', countsAsClassSession: true },
+        { date: '2026-12-07', dayOfWeek: 'Monday', periodNum: 3, endPeriodNum: null, startTime: '14:00', endTime: '15:30', status: 'attended', source: 'scheduled', countsAsClassSession: true },
       ]);
 
       // Subject 2: Fri Dec 11 skipped (exam), Sat Dec 12 attended
       expect(history[2]).toEqual([
-        { date: '2026-12-12', dayOfWeek: 'Saturday', periodNum: 2, startTime: '11:30', endTime: '13:00', status: 'attended' },
+        { date: '2026-12-12', dayOfWeek: 'Saturday', periodNum: 2, endPeriodNum: null, startTime: '11:30', endTime: '13:00', status: 'attended', source: 'scheduled', countsAsClassSession: true },
       ]);
     });
 
@@ -112,7 +112,7 @@ describe('calculations', () => {
       expect(buildSubjectAttendanceHistory('2026-12-20', slots, [], [], '2026-12-14')).toEqual({});
     });
 
-    it('merges dated manual adjustments chronologically and works even without semesterStart', () => {
+    it('merges dated manual adjustments inside the active window and omits edits outside semester bounds', () => {
       const slots = [
         { subject_id: 1, day_of_week: 'Monday', period_num: 1, start_time: '10:00', end_time: '11:30' },
       ];
@@ -135,10 +135,19 @@ describe('calculations', () => {
           action_type: 'remove_held_attended' as const,
           note: null,
         },
+        {
+          id: 12,
+          subject_id: 1,
+          date: '2026-12-05',
+          held_delta: 1,
+          attended_delta: 1,
+          action_type: 'add_held_attended' as const,
+          note: 'Before semester start',
+        },
       ];
 
       const merged = buildSubjectAttendanceHistory(
-        '2026-12-14',
+        '2026-12-09',
         slots,
         [],
         [],
@@ -151,9 +160,12 @@ describe('calculations', () => {
           date: '2026-12-14',
           dayOfWeek: 'Monday',
           periodNum: 1,
+          endPeriodNum: null,
           startTime: '10:00',
           endTime: '11:30',
           status: 'attended',
+          source: 'scheduled',
+          countsAsClassSession: true,
         },
         {
           date: '2026-12-14',
@@ -161,6 +173,7 @@ describe('calculations', () => {
           periodNum: 0,
           status: 'cancelled',
           source: 'manual',
+          countsAsClassSession: true,
           adjustmentId: 11,
           heldDelta: -1,
           attendedDelta: -1,
@@ -174,6 +187,7 @@ describe('calculations', () => {
           periodNum: 0,
           status: 'attended',
           source: 'manual',
+          countsAsClassSession: true,
           adjustmentId: 10,
           heldDelta: 1,
           attendedDelta: 1,
@@ -191,23 +205,37 @@ describe('calculations', () => {
         '2026-12-14',
         [manualAdjustments[0]]
       );
-      expect(withoutSemester[1]).toHaveLength(1);
-      expect(withoutSemester[1][0].note).toBe('Saturday makeup class');
+      expect(withoutSemester).toEqual({});
     });
   });
 
   describe('SQLite-backed calculation queries', () => {
-    it('calculates aggregate totals with manual offsets when slots are empty', async () => {
+    it('calculates aggregate totals cleanly when slots are empty', async () => {
       const mockDb = {
-        getAllAsync: jest.fn().mockResolvedValue([]),
-        getFirstAsync: jest.fn().mockResolvedValue({ h: 4, a: 3 }),
+        getFirstAsync: jest.fn().mockResolvedValue({
+          id: 1,
+          calculation_mode: 'aggregate',
+          semester_start: '2026-12-01',
+          semester_end: '',
+          exam_start: null,
+          exam_end: null,
+          onboarding_complete: 1,
+        }),
+        getAllAsync: jest.fn(async (sql: string) => {
+          if (sql.includes('FROM Subjects')) {
+            return [{ id: 1, name: 'Algo', type: 'theory', manual_held_offset: 4, manual_attended_offset: 3 }];
+          }
+          return [];
+        }),
       } as unknown as SQLiteDatabase;
 
       const result = await calculateAggregate(mockDb, '2026-12-01');
-      expect(result).toEqual({
+      expect(result).toMatchObject({
         totalHeld: 4,
         totalAttended: 3,
         percentage: 75,
+        displayPercentage: '75.00%',
+        isEligible: true,
         safeBunks: 0,
         classesNeeded: 0,
       });
@@ -220,18 +248,27 @@ describe('calculations', () => {
       const semesterStart = today;
 
       const subjects = [
-        { id: 1, name: 'Physics', manual_held_offset: 1, manual_attended_offset: 0 },
-        { id: 2, name: 'Chemistry', manual_held_offset: 0, manual_attended_offset: 0 },
+        { id: 1, name: 'Physics', type: 'theory', manual_held_offset: 1, manual_attended_offset: 0 },
+        { id: 2, name: 'Chemistry', type: 'theory', manual_held_offset: 0, manual_attended_offset: 0 },
       ];
       const slots = [
-        { subject_id: 1, day_of_week: targetDay },
-        { subject_id: 2, day_of_week: targetDay },
+        { subject_id: 1, day_of_week: targetDay, period_num: 1 },
+        { subject_id: 2, day_of_week: targetDay, period_num: 2 },
       ];
       const exceptions = [
-        { id: 1, date: today, period_num: 1, subject_id: 2, status: 'absent' },
+        { id: 1, date: today, period_num: 2, subject_id: 2, status: 'absent' },
       ];
 
       const mockDb = {
+        getFirstAsync: jest.fn().mockResolvedValue({
+          id: 1,
+          calculation_mode: 'per_subject',
+          semester_start: semesterStart,
+          semester_end: '',
+          exam_start: null,
+          exam_end: null,
+          onboarding_complete: 1,
+        }),
         getAllAsync: jest.fn(async (sql: string) => {
           if (sql.includes('FROM Subjects')) return subjects;
           if (sql.includes('FROM TimetableSlots')) return slots;
@@ -247,14 +284,32 @@ describe('calculations', () => {
         expect(results[1]).toMatchObject({ subjectId: 1, held: 2, attended: 1, percentage: 50 });
       } else {
         expect(results[0]).toMatchObject({ subjectId: 1, held: 1, attended: 0, percentage: 0 });
-        expect(results[1]).toMatchObject({ subjectId: 2, held: 0, attended: 0, percentage: 100 });
+        expect(results[1]).toMatchObject({ subjectId: 2, held: 0, attended: 0, percentage: 0 });
       }
     });
 
-    it('computes today stats and includes dated manual adjustments in getSubjectAttendanceHistory', async () => {
+    it('computes today stats and includes dated adjustments only when semester_start covers them', async () => {
       const mockDb = {
+        getFirstAsync: jest.fn().mockResolvedValue({
+          id: 1,
+          calculation_mode: 'per_subject',
+          semester_start: '2026-12-01',
+          semester_end: '2026-12-16',
+          exam_start: null,
+          exam_end: null,
+          onboarding_complete: 1,
+        }),
         getAllAsync: jest.fn(async (sql: string) => {
-          if (sql.includes('FROM TimetableSlots WHERE day_of_week')) return [{ id: 1 }, { id: 2 }, { id: 3 }];
+          if (sql.includes('FROM Subjects')) {
+            return [{ id: 9, name: 'Lab', type: 'lab', manual_held_offset: 0, manual_attended_offset: 0 }];
+          }
+          if (sql.includes('FROM TimetableSlots')) {
+            return [
+              { id: 1, subject_id: 1, period_num: 1 },
+              { id: 2, subject_id: 1, period_num: 2 },
+              { id: 3, subject_id: 1, period_num: 3 },
+            ];
+          }
           if (sql.includes('FROM DailyExceptions WHERE date =')) {
             return [
               { id: 1, date: '2026-12-16', period_num: 1, subject_id: 1, status: 'absent' },
@@ -281,9 +336,9 @@ describe('calculations', () => {
       const stats = await getTodayStats(mockDb, 'Wednesday', '2026-12-16');
       expect(stats).toEqual({ totalClasses: 3, attended: 1, absent: 1, cancelled: 1 });
 
-      const historyWithoutSemStart = await getSubjectAttendanceHistory(mockDb, '');
-      expect(historyWithoutSemStart[9]).toHaveLength(1);
-      expect(historyWithoutSemStart[9][0]).toMatchObject({
+      const historyWithSemStart = await getSubjectAttendanceHistory(mockDb, '2026-12-01');
+      expect(historyWithSemStart[9]).toHaveLength(1);
+      expect(historyWithSemStart[9][0]).toMatchObject({
         date: '2026-12-10',
         source: 'manual',
         note: 'Extra session',

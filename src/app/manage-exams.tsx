@@ -47,11 +47,13 @@ export default function ManageExamsScreen() {
 
   const handleAdd = async () => {
     if (!name.trim()) return;
-    if (startDate > endDate) {
+    const startStr = formatDate(startDate);
+    const endStr = formatDate(endDate);
+    if (startStr > endStr) {
       Alert.alert('Invalid Dates', 'Start date must be before or equal to the end date.');
       return;
     }
-    await addExamPeriod(db, name.trim(), formatDate(startDate), formatDate(endDate));
+    await addExamPeriod(db, name.trim(), startStr, endStr);
     setName('');
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     await loadExams();
@@ -117,6 +119,9 @@ export default function ManageExamsScreen() {
                   if (Platform.OS === 'android') setShowStartPicker(false);
                   if (d) setStartDate(d);
                 }}
+                onDismiss={() => {
+                  if (Platform.OS === 'android') setShowStartPicker(false);
+                }}
               />
             </View>
           )}
@@ -132,6 +137,9 @@ export default function ManageExamsScreen() {
                 onValueChange={(_e, d) => {
                   if (Platform.OS === 'android') setShowEndPicker(false);
                   if (d) setEndDate(d);
+                }}
+                onDismiss={() => {
+                  if (Platform.OS === 'android') setShowEndPicker(false);
                 }}
               />
             </View>

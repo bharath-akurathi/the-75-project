@@ -7,6 +7,7 @@
 export interface RawTimetableSlot {
   day: string;
   period_number: number;
+  end_period_number?: number;
   subject_raw: string;
   is_lab: boolean;
 }
@@ -59,7 +60,11 @@ export function validateTimetableJson(jsonString: string): ValidationResult {
   const validatedSlots: RawTimetableSlot[] = [];
 
   for (let i = 0; i < obj.slots.length; i++) {
-    const slot = obj.slots[i] as Record<string, unknown>;
+    const rawEntry = obj.slots[i];
+    if (!rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
+      return { valid: false, error: `Slot ${i + 1}: entry must be an object.` };
+    }
+    const slot = rawEntry as Record<string, unknown>;
 
     // Check required fields
     if (typeof slot.day !== 'string') {
@@ -67,13 +72,35 @@ export function validateTimetableJson(jsonString: string): ValidationResult {
     }
 
     // Normalize day name
-    const normalizedDay = slot.day.charAt(0).toUpperCase() + slot.day.slice(1).toLowerCase();
+    const trimmedDay = slot.day.trim();
+    const normalizedDay = trimmedDay.charAt(0).toUpperCase() + trimmedDay.slice(1).toLowerCase();
     if (!VALID_DAYS.includes(normalizedDay)) {
       return { valid: false, error: `Slot ${i + 1}: "${slot.day}" is not a valid day. Use Monday-Saturday.` };
     }
 
-    if (typeof slot.period_number !== 'number' || slot.period_number < 1) {
-      return { valid: false, error: `Slot ${i + 1}: "period_number" must be a positive number.` };
+    if (
+      typeof slot.period_number !== 'number' ||
+      !Number.isInteger(slot.period_number) ||
+      slot.period_number < 1
+    ) {
+      return { valid: false, error: `Slot ${i + 1}: "period_number" must be a positive whole number.` };
+    }
+
+    let endPeriodNumber: number | undefined;
+    if (slot.end_period_number !== undefined && slot.end_period_number !== null) {
+      if (
+        typeof slot.end_period_number !== 'number' ||
+        !Number.isInteger(slot.end_period_number) ||
+        slot.end_period_number < slot.period_number
+      ) {
+        return {
+          valid: false,
+          error: `Slot ${i + 1}: "end_period_number" must be a whole number >= period_number.`,
+        };
+      }
+      if (slot.end_period_number > slot.period_number) {
+        endPeriodNumber = slot.end_period_number;
+      }
     }
 
     if (typeof slot.subject_raw !== 'string') {
@@ -92,6 +119,7 @@ export function validateTimetableJson(jsonString: string): ValidationResult {
     validatedSlots.push({
       day: normalizedDay,
       period_number: slot.period_number,
+      ...(endPeriodNumber !== undefined ? { end_period_number: endPeriodNumber } : {}),
       subject_raw: slot.subject_raw.trim(),
       is_lab: isLab,
     });

@@ -146,9 +146,15 @@ export default function InsightsScreen() {
             <View style={styles.ringSection}>
               <AttendanceRing
                 percentage={aggregateData.percentage}
+                attended={aggregateData.totalAttended}
+                held={aggregateData.totalHeld}
                 size={200}
                 label="Overall Attendance"
-                sublabel={`${aggregateData.totalAttended} / ${aggregateData.totalHeld} classes`}
+                sublabel={
+                  aggregateData.totalHeld > 0
+                    ? `${aggregateData.totalAttended} / ${aggregateData.totalHeld} classes`
+                    : 'No classes held yet'
+                }
               />
             </View>
 
@@ -156,7 +162,16 @@ export default function InsightsScreen() {
             <View style={styles.bunkMeterCard}>
               <Text style={styles.bunkMeterLabel}>THE BUNK METER</Text>
               <View style={styles.bunkMeterCenter}>
-                {aggregateData.safeBunks >= 0 ? (
+                {aggregateData.totalHeld === 0 ? (
+                  <>
+                    <Text style={[styles.bunkMeterNumber, { color: Colors.dark.textMuted }]}>
+                      0
+                    </Text>
+                    <Text style={styles.bunkMeterUnit}>
+                      No classes held yet
+                    </Text>
+                  </>
+                ) : aggregateData.isEligible ? (
                   <>
                     <Text style={[styles.bunkMeterNumber, { color: getBunkMeterColor(aggregateData.safeBunks) }]}>
                       {aggregateData.safeBunks}

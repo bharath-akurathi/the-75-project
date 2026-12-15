@@ -22,7 +22,7 @@ import type { TimetableSlotWithSubject, DailyException, UserPreferences, ExamPer
 import { PeriodCard, PeriodStatus } from '@/components/PeriodCard';
 import { EmptyState } from '@/components/EmptyState';
 import { Logo } from '@/components/Logo';
-import { getDayOfWeek, formatDate, formatDateDisplay, getDatesFromStart, isToday, parseDate } from '@/utils/dateHelpers';
+import { getDayOfWeek, formatDate, formatDateDisplay, getDatesFromStart, getEffectiveEndDateStr, isToday, parseDate } from '@/utils/dateHelpers';
 import { Colors } from '@/theme/colors';
 import { Typography } from '@/theme/typography';
 import { Spacing, BorderRadius } from '@/theme/spacing';
@@ -32,40 +32,70 @@ export default function TodayScreen() {
   const insets = useSafeAreaInsets();
   const dateScrollerRef = useRef<ScrollView>(null);
   const didInitialScrollRef = useRef(false);
+  const requestSeqRef = useRef(0);
   const [selectedDate, setSelectedDate] = useState(new Date());
+  const [loadedDateStr, setLoadedDateStr] = useState(() => formatDate(new Date()));
   const [slots, setSlots] = useState<TimetableSlotWithSubject[]>([]);
   const [exceptions, setExceptions] = useState<DailyException[]>([]);
   const [prefs, setPrefs] = useState<UserPreferences | null>(null);
   const [examPeriods, setExamPeriods] = useState<ExamPeriod[]>([]);
   const [refreshing, setRefreshing] = useState(false);
 
+  const todayStr = formatDate(new Date());
   const dayOfWeek = getDayOfWeek(selectedDate);
   const dateStr = formatDate(selectedDate);
   const isSunday = dayOfWeek === 'Sunday';
   const isViewingToday = isToday(selectedDate);
-  const dates = getDatesFromStart(prefs?.semester_start || formatDate(new Date()));
+  const effectiveEndStr = getEffectiveEndDateStr(prefs?.semester_end, todayStr);
+  const dates = getDatesFromStart(prefs?.semester_start || todayStr, prefs?.semester_end, todayStr);
+  const isOutsideWindow = Boolean(
+    prefs &&
+      (!prefs.semester_start ||
+        dateStr < prefs.semester_start ||
+        dateStr > effectiveEndStr)
+  );
+  const isDateSynced = loadedDateStr === dateStr;
 
   const isExamMode = examPeriods.some(ep => dateStr >= ep.start_date && dateStr <= ep.end_date);
 
   const loadData = useCallback(async () => {
-    const p = await getPreferences(db);
+    const requestId = ++requestSeqRef.current;
+    const targetDateStr = dateStr;
+    const targetDayOfWeek = dayOfWeek;
+    const targetTodayStr = formatDate(new Date());
+
+    const [p, eps] = await Promise.all([getPreferences(db), getExamPeriods(db)]);
+    if (requestSeqRef.current !== requestId) return;
+
     setPrefs(p);
-    
-    const eps = await getExamPeriods(db);
     setExamPeriods(eps);
 
-    const isCurrentExamMode = eps.some(ep => dateStr >= ep.start_date && dateStr <= ep.end_date);
+    const targetEndStr = getEffectiveEndDateStr(p.semester_end, targetTodayStr);
+    const targetOutside =
+      !p.semester_start ||
+      targetDateStr < p.semester_start ||
+      targetDateStr > targetEndStr;
+    const isCurrentExamMode = eps.some(
+      ep => targetDateStr >= ep.start_date && targetDateStr <= ep.end_date
+    );
 
-    if (isSunday || isCurrentExamMode) {
+    if (targetOutside || targetDayOfWeek === 'Sunday' || isCurrentExamMode) {
       setSlots([]);
       setExceptions([]);
+      setLoadedDateStr(targetDateStr);
       return;
     }
-    const s = await getSlotsForDay(db, dayOfWeek);
-    const e = await getExceptionsForDate(db, dateStr);
+
+    const [s, e] = await Promise.all([
+      getSlotsForDay(db, targetDayOfWeek, targetDateStr),
+      getExceptionsForDate(db, targetDateStr),
+    ]);
+    if (requestSeqRef.current !== requestId) return;
+
     setSlots(s);
     setExceptions(e);
-  }, [db, dayOfWeek, dateStr, isSunday]);
+    setLoadedDateStr(targetDateStr);
+  }, [db, dayOfWeek, dateStr]);
 
   useFocusEffect(
     useCallback(() => {
@@ -75,8 +105,11 @@ export default function TodayScreen() {
 
   const onRefresh = async () => {
     setRefreshing(true);
-    await loadData();
-    setRefreshing(false);
+    try {
+      await loadData();
+    } finally {
+      setRefreshing(false);
+    }
   };
 
   const getStatus = (slot: TimetableSlotWithSubject): PeriodStatus => {
@@ -88,26 +121,37 @@ export default function TodayScreen() {
   };
 
   const handleStatusChange = async (slot: TimetableSlotWithSubject, newStatus: PeriodStatus) => {
+    if (!isDateSynced || isOutsideWindow) return;
     if (newStatus === 'present') {
       // Remove exception (default is present)
-      await removeException(db, dateStr, slot.period_num, slot.subject_id);
+      await removeException(db, loadedDateStr, slot.period_num, slot.subject_id);
     } else {
-      await setException(db, dateStr, slot.period_num, slot.subject_id, newStatus);
+      await setException(db, loadedDateStr, slot.period_num, slot.subject_id, newStatus);
     }
     await loadData();
   };
 
   const handleJumpToToday = () => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    setSelectedDate(new Date());
+    const target =
+      prefs?.semester_start && todayStr > effectiveEndStr && dates.length > 0
+        ? dates[dates.length - 1]
+        : new Date();
+    setSelectedDate(target);
     dateScrollerRef.current?.scrollToEnd({ animated: true });
   };
 
-  // Stats
-  const totalClasses = slots.length;
-  const absentCount = exceptions.filter(e => e.status === 'absent').length;
-  const cancelledCount = exceptions.filter(e => e.status === 'cancelled').length;
-  const presentCount = totalClasses - absentCount - cancelledCount;
+  // Match day header stats strictly to active slots for this date
+  const totalClasses = isDateSynced ? slots.length : 0;
+  let absentCount = 0;
+  let presentCount = 0;
+  if (isDateSynced) {
+    for (const slot of slots) {
+      const st = getStatus(slot);
+      if (st === 'absent') absentCount++;
+      else if (st === 'present') presentCount++;
+    }
+  }
 
   return (
     <View style={styles.container}>
@@ -206,7 +250,23 @@ export default function TodayScreen() {
           <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={Colors.rose} />
         }
       >
-        {isExamMode ? (
+        {!isDateSynced ? (
+          <View style={styles.emptyContainer}>
+            <EmptyState
+              icon="hourglass-outline"
+              title="Loading Schedule"
+              subtitle="Loading classes for this date..."
+            />
+          </View>
+        ) : isOutsideWindow ? (
+          <View style={styles.emptyContainer}>
+            <EmptyState
+              icon="calendar-outline"
+              title="Outside Semester Window"
+              subtitle="This date falls outside your active semester dates."
+            />
+          </View>
+        ) : isExamMode ? (
           <View style={styles.emptyContainer}>
             <EmptyState
               icon="alert-circle-outline"
@@ -235,11 +295,13 @@ export default function TodayScreen() {
             <PeriodCard
               key={`${slot.id}-${slot.period_num}`}
               periodNum={slot.period_num}
+              endPeriodNum={slot.end_period_num}
               subjectName={slot.subject_name}
               subjectType={slot.subject_type}
               startTime={slot.start_time}
               endTime={slot.end_time}
               status={getStatus(slot)}
+              disabled={!isDateSynced || isOutsideWindow}
               onStatusChange={(status) => handleStatusChange(slot, status)}
             />
           ))

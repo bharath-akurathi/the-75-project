@@ -31,8 +31,7 @@ import {
 } from '@/database/queries';
 import {
   MANUAL_ADJUSTMENT_META,
-  calculatePerSubject,
-  getSubjectAttendanceHistory,
+  loadAttendanceReport,
   type ClassAttendanceStatus,
   type SubjectClassEntry,
   type SubjectResult,
@@ -78,7 +77,6 @@ interface SubjectHistorySectionProps {
   hasSemesterStart: boolean;
   manualHeldOffset: number;
   manualAttendedOffset: number;
-  subjectAdjustments: ManualAdjustment[];
   filter: HistoryFilter;
   showAll: boolean;
   isExporting: boolean;
@@ -96,7 +94,6 @@ function SubjectHistorySection({
   hasSemesterStart,
   manualHeldOffset,
   manualAttendedOffset,
-  subjectAdjustments,
   filter,
   showAll,
   isExporting,
@@ -105,16 +102,16 @@ function SubjectHistorySection({
   onExportSubject,
   onDeleteAdjustment,
 }: SubjectHistorySectionProps) {
-  const attendedCount = entries.filter((e) => e.status === 'attended').length;
-  const absentCount = entries.filter((e) => e.status === 'absent').length;
-  const filtered = filter === 'all' ? entries : entries.filter((e) => e.status === filter);
+  const classEntries = entries.filter((e) => e.countsAsClassSession !== false);
+  const attendedCount = classEntries.filter((e) => e.status === 'attended').length;
+  const absentCount = classEntries.filter((e) => e.status === 'absent').length;
+  const filtered =
+    filter === 'all'
+      ? entries
+      : classEntries.filter((e) => e.status === filter);
   const visibleEntries = showAll ? filtered : filtered.slice(0, DEFAULT_VISIBLE_LOGS);
 
-  const datedHeldSum = subjectAdjustments.reduce((acc, a) => acc + a.held_delta, 0);
-  const datedAttendedSum = subjectAdjustments.reduce((acc, a) => acc + a.attended_delta, 0);
-  const legacyHeldOffset = manualHeldOffset - datedHeldSum;
-  const legacyAttendedOffset = manualAttendedOffset - datedAttendedSum;
-  const hasLegacyOffset = legacyHeldOffset !== 0 || legacyAttendedOffset !== 0;
+  const hasLegacyOffset = manualHeldOffset !== 0 || manualAttendedOffset !== 0;
 
   return (
     <View style={styles.historyContainer}>
@@ -126,8 +123,8 @@ function SubjectHistorySection({
 
       {hasLegacyOffset && (
         <Text style={styles.manualOffsetNote}>
-          Includes earlier undated offset ({formatSignedOffset(legacyHeldOffset)} held,{' '}
-          {formatSignedOffset(legacyAttendedOffset)} attended)
+          Includes legacy undated offset ({formatSignedOffset(manualHeldOffset)} held,{' '}
+          {formatSignedOffset(manualAttendedOffset)} attended)
         </Text>
       )}
 
@@ -192,11 +189,17 @@ function SubjectHistorySection({
                 const meta = STATUS_META[entry.status];
                 const isManual = entry.source === 'manual';
                 const dateLabel = formatDateDisplay(parseDate(entry.date));
+                const periodPrefix =
+                  entry.endPeriodNum && entry.endPeriodNum > entry.periodNum
+                    ? `P${entry.periodNum}-${entry.endPeriodNum}`
+                    : `P${entry.periodNum}`;
                 const periodLabel = isManual
                   ? `${entry.actionLabel ?? 'Manual Adjustment'}${entry.note ? ` · ${entry.note}` : ''}`
                   : entry.startTime && entry.endTime
-                    ? `P${entry.periodNum} · ${formatTime(entry.startTime)} - ${formatTime(entry.endTime)}`
-                    : `Period ${entry.periodNum}`;
+                    ? `${periodPrefix} · ${formatTime(entry.startTime)} - ${formatTime(entry.endTime)}`
+                    : entry.endPeriodNum && entry.endPeriodNum > entry.periodNum
+                      ? `Periods ${entry.periodNum}-${entry.endPeriodNum}`
+                      : `Period ${entry.periodNum}`;
                 const badgeLabel =
                   isManual && entry.actionType
                     ? MANUAL_ADJUSTMENT_META[entry.actionType].shortLabel
@@ -256,6 +259,11 @@ export default function ManageSubjectsScreen() {
   const [subjectStats, setSubjectStats] = useState<SubjectResult[]>([]);
   const [subjectHistory, setSubjectHistory] = useState<Record<number, SubjectClassEntry[]>>({});
   const [manualAdjustments, setManualAdjustments] = useState<ManualAdjustment[]>([]);
+  const [semesterWindow, setSemesterWindow] = useState<{ start: string; end: string; rawEnd: string }>({
+    start: '',
+    end: '',
+    rawEnd: '',
+  });
   const [hasSemesterStart, setHasSemesterStart] = useState(false);
   const [expandedSubjectId, setExpandedSubjectId] = useState<number | null>(null);
   const [historyFilter, setHistoryFilter] = useState<HistoryFilter>('all');
@@ -279,21 +287,22 @@ export default function ManageSubjectsScreen() {
   const [isExporting, setIsExporting] = useState(false);
 
   const loadSubjects = useCallback(async () => {
-    const [data, prefs, adjustments] = await Promise.all([
+    const [data, prefs, adjustments, report] = await Promise.all([
       getAllSubjects(db),
       getPreferences(db),
       getManualAdjustments(db),
+      loadAttendanceReport(db),
     ]);
     setSubjects(data);
     setManualAdjustments(adjustments);
     setHasSemesterStart(Boolean(prefs.semester_start));
-
-    const [stats, history] = await Promise.all([
-      prefs.semester_start ? calculatePerSubject(db, prefs.semester_start) : Promise.resolve([]),
-      getSubjectAttendanceHistory(db, prefs.semester_start),
-    ]);
-    setSubjectStats(stats);
-    setSubjectHistory(history);
+    setSemesterWindow({
+      start: report.effectiveStart,
+      end: report.effectiveEnd,
+      rawEnd: prefs.semester_end,
+    });
+    setSubjectStats(report.subjectResults);
+    setSubjectHistory(report.historyBySubject);
   }, [db]);
 
   useFocusEffect(
@@ -330,8 +339,13 @@ export default function ManageSubjectsScreen() {
     const stat = subjectStats.find((s) => s.subjectId === adj.subject_id);
     const currentHeld = stat ? stat.held : (subject?.manual_held_offset ?? 0);
     const currentAttended = stat ? stat.attended : (subject?.manual_attended_offset ?? 0);
-    const nextHeld = currentHeld - adj.held_delta;
-    const nextAttended = currentAttended - adj.attended_delta;
+    const isEligibleAdj =
+      hasSemesterStart &&
+      Boolean(semesterWindow.start) &&
+      adj.date >= semesterWindow.start &&
+      adj.date <= semesterWindow.end;
+    const nextHeld = isEligibleAdj ? currentHeld - adj.held_delta : currentHeld;
+    const nextAttended = isEligibleAdj ? currentAttended - adj.attended_delta : currentAttended;
 
     if (nextHeld < 0 || nextAttended < 0 || nextAttended > nextHeld) {
       Alert.alert(
@@ -461,9 +475,9 @@ export default function ManageSubjectsScreen() {
           const displayHeld = stat ? stat.held : subject.manual_held_offset;
           const displayAttended = stat ? stat.attended : subject.manual_attended_offset;
           const entries = subjectHistory[subject.id] ?? [];
-          const subjectAdjustments = manualAdjustments.filter(a => a.subject_id === subject.id);
-          const attendedLogCount = entries.filter(e => e.status === 'attended').length;
-          const absentLogCount = entries.filter(e => e.status === 'absent').length;
+          const classEntries = entries.filter(e => e.countsAsClassSession !== false);
+          const attendedLogCount = classEntries.filter(e => e.status === 'attended').length;
+          const absentLogCount = classEntries.filter(e => e.status === 'absent').length;
           const isExpanded = expandedSubjectId === subject.id;
 
           const historySummary = !hasSemesterStart && entries.length === 0
@@ -554,7 +568,6 @@ export default function ManageSubjectsScreen() {
                 hasSemesterStart={hasSemesterStart}
                 manualHeldOffset={subject.manual_held_offset}
                 manualAttendedOffset={subject.manual_attended_offset}
-                subjectAdjustments={subjectAdjustments}
                 filter={historyFilter}
                 showAll={showAllHistory}
                 isExporting={isExporting}
@@ -578,6 +591,8 @@ export default function ManageSubjectsScreen() {
         displayHeld={modalHeld}
         displayAttended={modalAttended}
         adjustments={modalAdjustments}
+        semesterStart={semesterWindow.start}
+        semesterEnd={semesterWindow.rawEnd}
         initialAction={editModalState?.initialAction ?? null}
         onClose={() => setEditModalState(null)}
         onRename={handleRenameSubject}

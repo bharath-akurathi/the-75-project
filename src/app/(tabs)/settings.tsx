@@ -25,21 +25,19 @@ import {
   setCalculationMode,
   setSemesterStart as setSemesterStartDB,
   getAllSubjects,
-  getAllSlots,
-  addSubject,
-  renameSubject,
-  deleteSubject,
+  getActiveSlots,
   addSlot,
   deleteSlot,
+  deleteSlotProspective,
+  importTimetableData,
+  SlotConflictError,
   resetAllData,
   getAllPeriodTimings,
   setSemesterEnd as setSemesterEndDB,
-  setExamDates as setExamDatesDB,
-  updateSubjectOffsets,
 } from '@/database/queries';
 import type { Subject, TimetableSlotWithSubject, UserPreferences, PeriodTiming } from '@/database/queries';
 import { JsonPasteModal } from '@/components/JsonPasteModal';
-import { validateTimetableJson, extractUniqueSubjects } from '@/utils/jsonValidator';
+import { validateTimetableJson } from '@/utils/jsonValidator';
 import { formatDate, formatDateDisplay, parseDate } from '@/utils/dateHelpers';
 import { runCsvExportWithFeedback } from '@/utils/exportService';
 import { Logo } from '@/components/Logo';
@@ -74,7 +72,7 @@ export default function SettingsScreen() {
   const loadData = useCallback(async () => {
     const p = await getPreferences(db);
     const s = await getAllSubjects(db);
-    const sl = await getAllSlots(db);
+    const sl = await getActiveSlots(db);
     const t = await getAllPeriodTimings(db);
     setPrefs(p);
     setSubjects(s);
@@ -125,27 +123,96 @@ export default function SettingsScreen() {
   };
 
 
-  const handleDeleteSlot = async (slotId: number) => {
-    await deleteSlot(db, slotId);
-    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    await loadData();
+  const handleDeleteSlot = (slot: TimetableSlotWithSubject) => {
+    Alert.alert(
+      'Remove Weekly Slot',
+      `Remove ${slot.subject_name} (${slot.day_of_week} P${slot.period_num}) from your schedule?`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'From Today Onward',
+          onPress: async () => {
+            await deleteSlotProspective(db, slot.id, formatDate(new Date()));
+            Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+            await loadData();
+          },
+        },
+        {
+          text: 'Whole Semester',
+          style: 'destructive',
+          onPress: async () => {
+            await deleteSlot(db, slot.id);
+            Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+            await loadData();
+          },
+        },
+      ]
+    );
   };
 
   const handleAddSlot = async () => {
-    if (!addSlotSubjectId || !addSlotPeriod.trim()) {
+    const trimmedPeriod = addSlotPeriod.trim();
+    if (!addSlotSubjectId || !trimmedPeriod) {
       Alert.alert('Incomplete', 'Select a subject and enter a period number.');
       return;
     }
-    const periodNum = parseInt(addSlotPeriod, 10);
-    if (isNaN(periodNum) || periodNum < 1) {
-      Alert.alert('Invalid', 'Period must be a positive number.');
+    if (!/^\d+$/.test(trimmedPeriod)) {
+      Alert.alert('Invalid', 'Period must be a positive whole number.');
       return;
     }
-    await addSlot(db, addSlotDay, periodNum, addSlotSubjectId);
-    setAddSlotPeriod('');
-    setShowSchedule(true);
-    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    await loadData();
+    const periodNum = Number(trimmedPeriod);
+    if (!Number.isInteger(periodNum) || periodNum < 1) {
+      Alert.alert('Invalid', 'Period must be a positive whole number.');
+      return;
+    }
+
+    const today = formatDate(new Date());
+    try {
+      await addSlot(db, addSlotDay, periodNum, addSlotSubjectId, {
+        effectiveFrom: today,
+      });
+      setAddSlotPeriod('');
+      setShowSchedule(true);
+      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+      await loadData();
+    } catch (error) {
+      if (error instanceof SlotConflictError) {
+        Alert.alert(
+          'Period Conflict',
+          `${error.day} Period ${error.periodNum} is currently assigned to ${error.existingSubjectName}. Replace it?`,
+          [
+            { text: 'Cancel', style: 'cancel' },
+            {
+              text: 'From Today Onward',
+              onPress: async () => {
+                await addSlot(db, addSlotDay, periodNum, addSlotSubjectId, {
+                  effectiveFrom: today,
+                  onConflict: 'replace_prospective',
+                });
+                setAddSlotPeriod('');
+                setShowSchedule(true);
+                await loadData();
+              },
+            },
+            {
+              text: 'Whole Semester',
+              style: 'destructive',
+              onPress: async () => {
+                await addSlot(db, addSlotDay, periodNum, addSlotSubjectId, {
+                  effectiveFrom: null,
+                  onConflict: 'replace_retrospective',
+                });
+                setAddSlotPeriod('');
+                setShowSchedule(true);
+                await loadData();
+              },
+            },
+          ]
+        );
+        return;
+      }
+      Alert.alert('Error', 'Failed to add slot.');
+    }
   };
 
   const handleJsonImport = async (jsonString: string) => {
@@ -155,39 +222,68 @@ export default function SettingsScreen() {
       return;
     }
 
-    try {
-      const uniqueSubjects = extractUniqueSubjects(result.data);
-      const existingSubjects = await getAllSubjects(db);
-      const subjectMap: Record<string, number> = {};
+    const parsedData = result.data;
+    const today = formatDate(new Date());
 
-      // Map existing subjects
-      for (const s of existingSubjects) {
-        subjectMap[s.name.toLowerCase()] = s.id;
-      }
-
-      // Create new subjects
-      for (const { name, isLab } of uniqueSubjects) {
-        if (!subjectMap[name.toLowerCase()]) {
-          const id = await addSubject(db, name, isLab ? 'lab' : 'theory');
-          subjectMap[name.toLowerCase()] = id;
-        }
-      }
-
-      // Create slots
-      for (const slot of result.data.slots) {
-        const subjectId = subjectMap[slot.subject_raw.toLowerCase()];
-        if (subjectId) {
-          await addSlot(db, slot.day, slot.period_number, subjectId);
-        }
-      }
-
+    const finishImport = async (
+      res: Awaited<ReturnType<typeof importTimetableData>>
+    ) => {
       setShowJsonModal(false);
       setShowSchedule(true);
       await loadData();
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      Alert.alert('Success!', `Imported ${result.data.slots.length} slots.`);
-    } catch {
-      Alert.alert('Error', 'Failed to import timetable.');
+      Alert.alert(
+        'Success!',
+        `Added ${res.addedSlots} slot(s) (${res.replacedSlots} replaced, ${res.skippedDuplicates} unchanged).`
+      );
+    };
+
+    try {
+      const importRes = await importTimetableData(db, parsedData, {
+        effectiveFrom: today,
+        onConflict: 'fail',
+      });
+
+      if (importRes.conflicts.length > 0) {
+        const preview = importRes.conflicts
+          .slice(0, 3)
+          .map((c) => `${c.day} P${c.periodNum}: ${c.existingSubjectName} -> ${c.incomingSubjectName}`)
+          .join('\n');
+        Alert.alert(
+          'Schedule Conflict',
+          `Some periods already have another subject:\n${preview}`,
+          [
+            { text: 'Cancel', style: 'cancel' },
+            {
+              text: 'From Today Onward',
+              onPress: async () => {
+                const resolved = await importTimetableData(db, parsedData, {
+                  effectiveFrom: today,
+                  onConflict: 'replace_prospective',
+                });
+                await finishImport(resolved);
+              },
+            },
+            {
+              text: 'Whole Semester',
+              style: 'destructive',
+              onPress: async () => {
+                const resolved = await importTimetableData(db, parsedData, {
+                  effectiveFrom: null,
+                  onConflict: 'replace_retrospective',
+                });
+                await finishImport(resolved);
+              },
+            },
+          ]
+        );
+        return;
+      }
+
+      await finishImport(importRes);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to import timetable.';
+      Alert.alert('Error', msg);
     }
   };
 
@@ -220,9 +316,19 @@ export default function SettingsScreen() {
                   text: 'Yes, Reset',
                   style: 'destructive',
                   onPress: async () => {
-                    await resetAllData(db);
-                    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
-                    await loadData();
+                    try {
+                      await resetAllData(db);
+                      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
+                      if (router.canDismiss()) {
+                        router.dismissAll();
+                      }
+                      router.replace('/(onboarding)/welcome');
+                    } catch {
+                      Alert.alert(
+                        'Reset Failed',
+                        'Could not reset all data. Your previous data has been kept intact.'
+                      );
+                    }
                   },
                 },
               ]
@@ -305,6 +411,9 @@ export default function SettingsScreen() {
               mode="date"
               display={Platform.OS === 'ios' ? 'spinner' : 'default'}
               onValueChange={handleDateChange}
+              onDismiss={() => {
+                if (Platform.OS === 'android') setShowDatePicker(false);
+              }}
               maximumDate={new Date()}
               themeVariant="dark"
             />
@@ -338,6 +447,9 @@ export default function SettingsScreen() {
               mode="date"
               display={Platform.OS === 'ios' ? 'spinner' : 'default'}
               onValueChange={handleEndDateChange}
+              onDismiss={() => {
+                if (Platform.OS === 'android') setShowEndPicker(false);
+              }}
               minimumDate={prefs?.semester_start ? parseDate(prefs.semester_start) : undefined}
               themeVariant="dark"
             />
@@ -471,9 +583,13 @@ export default function SettingsScreen() {
                       .sort((a, b) => a.period_num - b.period_num)
                       .map((slot) => (
                         <View key={slot.id} style={styles.timetableSlot}>
-                          <Text style={styles.timetableSlotPeriod}>P{slot.period_num}</Text>
+                          <Text style={styles.timetableSlotPeriod}>
+                            {slot.end_period_num && slot.end_period_num > slot.period_num
+                              ? `P${slot.period_num}-${slot.end_period_num}`
+                              : `P${slot.period_num}`}
+                          </Text>
                           <Text style={styles.timetableSlotName} numberOfLines={1}>{slot.subject_name}</Text>
-                          <TouchableOpacity onPress={() => handleDeleteSlot(slot.id)} hitSlop={8}>
+                          <TouchableOpacity onPress={() => handleDeleteSlot(slot)} hitSlop={8}>
                             <Ionicons name="close" size={16} color={Colors.dark.textMuted} />
                           </TouchableOpacity>
                         </View>

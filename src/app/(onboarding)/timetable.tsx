@@ -18,8 +18,15 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useSQLiteContext } from 'expo-sqlite';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import * as Haptics from 'expo-haptics';
-import { addSubject, addSlot, getAllSubjects, getAllSlots } from '@/database/queries';
-import { validateTimetableJson, extractUniqueSubjects } from '@/utils/jsonValidator';
+import {
+  addSubject,
+  addSlot,
+  getAllSubjects,
+  getActiveSlots,
+  importTimetableData,
+  SlotConflictError,
+} from '@/database/queries';
+import { validateTimetableJson } from '@/utils/jsonValidator';
 import { JsonPasteModal } from '@/components/JsonPasteModal';
 import { Colors } from '@/theme/colors';
 import { Typography } from '@/theme/typography';
@@ -43,7 +50,7 @@ export default function TimetableScreen() {
 
   const refreshData = useCallback(async () => {
     const s = await getAllSubjects(db);
-    const sl = await getAllSlots(db);
+    const sl = await getActiveSlots(db);
     setSubjects(s);
     setSlots(sl);
   }, [db]);
@@ -55,55 +62,86 @@ export default function TimetableScreen() {
       return;
     }
 
+    const parsedData = result.data;
+
     try {
-      // Extract unique subjects and create them
-      const uniqueSubjects = extractUniqueSubjects(result.data);
-      const subjectMap: Record<string, number> = {};
+      const importRes = await importTimetableData(db, parsedData, {
+        effectiveFrom: null,
+        onConflict: 'fail',
+      });
 
-      for (const { name, isLab } of uniqueSubjects) {
-        const id = await addSubject(db, name, isLab ? 'lab' : 'theory');
-        subjectMap[name] = id;
-      }
-
-      // Create slots
-      for (const slot of result.data.slots) {
-        const subjectId = subjectMap[slot.subject_raw];
-        if (subjectId) {
-          await addSlot(db, slot.day, slot.period_number, subjectId);
-        }
+      if (importRes.conflicts.length > 0) {
+        const sample = importRes.conflicts
+          .slice(0, 3)
+          .map((c) => `${c.day} P${c.periodNum}: ${c.existingSubjectName} -> ${c.incomingSubjectName}`)
+          .join('\n');
+        Alert.alert(
+          'Schedule Conflict',
+          `Some periods already have a different subject:\n${sample}`,
+          [
+            { text: 'Cancel', style: 'cancel' },
+            {
+              text: 'Replace Existing',
+              onPress: async () => {
+                const resolved = await importTimetableData(db, parsedData, {
+                  effectiveFrom: null,
+                  onConflict: 'replace_retrospective',
+                });
+                setShowJsonModal(false);
+                await refreshData();
+                Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+                Alert.alert(
+                  'Success!',
+                  `Imported ${resolved.addedSlots} slot(s) (${resolved.replacedSlots} replaced, ${resolved.skippedDuplicates} unchanged).`
+                );
+              },
+            },
+          ]
+        );
+        return;
       }
 
       setShowJsonModal(false);
       await refreshData();
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      Alert.alert('Success!', `Imported ${uniqueSubjects.length} subjects and ${result.data.slots.length} slots.`);
+      Alert.alert(
+        'Success!',
+        `Imported ${importRes.importedSubjects} new subject(s) and ${importRes.addedSlots} slot(s).`
+      );
     } catch (error) {
-      Alert.alert('Import Error', 'Failed to import timetable. Please try again.');
+      const message = error instanceof Error ? error.message : 'Failed to import timetable. Please try again.';
+      Alert.alert('Import Error', message);
     }
   };
 
   const handleManualAdd = async () => {
-    if (!newSubject.trim() || !newPeriod.trim()) {
+    const trimmedPeriod = newPeriod.trim();
+    const trimmedSubject = newSubject.trim();
+    if (!trimmedSubject || !trimmedPeriod) {
       Alert.alert('Incomplete', 'Please fill in subject name and period number.');
       return;
     }
 
-    const periodNum = parseInt(newPeriod, 10);
-    if (isNaN(periodNum) || periodNum < 1) {
-      Alert.alert('Invalid Period', 'Period must be a positive number.');
+    if (!/^\d+$/.test(trimmedPeriod)) {
+      Alert.alert('Invalid Period', 'Period must be a positive whole number.');
+      return;
+    }
+
+    const periodNum = Number(trimmedPeriod);
+    if (!Number.isInteger(periodNum) || periodNum < 1) {
+      Alert.alert('Invalid Period', 'Period must be a positive whole number.');
       return;
     }
 
     try {
-      // Find or create subject
       let subjectId: number;
       const existing = subjects.find(
-        s => s.name.toLowerCase() === newSubject.trim().toLowerCase()
+        s => s.name.toLowerCase() === trimmedSubject.toLowerCase()
       );
       if (existing) {
         subjectId = existing.id;
       } else {
-        subjectId = await addSubject(db, newSubject.trim());
+        subjectId = await addSubject(db, trimmedSubject);
       }
 
       await addSlot(db, newDay, periodNum, subjectId);
@@ -112,6 +150,32 @@ export default function TimetableScreen() {
       setNewPeriod('');
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     } catch (error) {
+      if (error instanceof SlotConflictError) {
+        Alert.alert(
+          'Period Already Occupied',
+          `${error.day} Period ${error.periodNum} is currently assigned to ${error.existingSubjectName}. Replace it?`,
+          [
+            { text: 'Cancel', style: 'cancel' },
+            {
+              text: 'Replace',
+              onPress: async () => {
+                const refreshedSubjects = await getAllSubjects(db);
+                const target = refreshedSubjects.find(
+                  (s) => s.name.toLowerCase() === trimmedSubject.toLowerCase()
+                );
+                const subjectId = target ? target.id : await addSubject(db, trimmedSubject);
+                await addSlot(db, newDay, periodNum, subjectId, {
+                  onConflict: 'replace_retrospective',
+                });
+                await refreshData();
+                setNewSubject('');
+                setNewPeriod('');
+              },
+            },
+          ]
+        );
+        return;
+      }
       Alert.alert('Error', 'Failed to add slot.');
     }
   };

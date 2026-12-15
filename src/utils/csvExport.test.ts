@@ -34,6 +34,8 @@ describe('csvExport', () => {
           held: 10,
           attended: 8,
           percentage: 80,
+          displayPercentage: '80.00%',
+          isEligible: true,
           safeBunks: 0,
           classesNeeded: 0,
         },
@@ -91,6 +93,8 @@ describe('csvExport', () => {
           held: 5,
           attended: 4,
           percentage: 80,
+          displayPercentage: '80.00%',
+          isEligible: true,
           safeBunks: 0,
           classesNeeded: 0,
         },
@@ -147,6 +151,8 @@ describe('csvExport', () => {
         held: 2,
         attended: 1,
         percentage: 50,
+        displayPercentage: '50.00%',
+        isEligible: false,
         safeBunks: -1,
         classesNeeded: 2,
       };
@@ -238,6 +244,8 @@ describe('csvExport', () => {
             held: 5,
             attended: 4,
             percentage: 80,
+            displayPercentage: '80.00%',
+            isEligible: true,
             safeBunks: 0,
             classesNeeded: 0,
           },
@@ -248,9 +256,12 @@ describe('csvExport', () => {
             id: 10,
             day_of_week: 'Monday',
             period_num: 1,
+            end_period_num: null,
             subject_id: 1,
             subject_name: 'Operating Systems',
             subject_type: 'theory',
+            effective_from: null,
+            effective_to: null,
           },
         ],
         examPeriods: [{ id: 2, name: 'Midterms', start_date: '2026-10-10', end_date: '2026-10-15' }],
@@ -300,7 +311,7 @@ describe('csvExport', () => {
       expect(csv).toContain('## PERIOD TIMINGS');
       expect(csv).toContain('1,10:00,11:30');
       expect(csv).toContain('## TIMETABLE SLOTS');
-      expect(csv).toContain('10,Monday,1,1,Operating Systems,theory');
+      expect(csv).toContain('10,Monday,1,,1,Operating Systems,theory,,');
       expect(csv).toContain('## EXAM PERIODS');
       expect(csv).toContain('2,Midterms,2026-10-10,2026-10-15');
       expect(csv).toContain('## DAILY EXCEPTIONS');

@@ -27,6 +27,8 @@ describe('jsonValidator', () => {
       expect(validateTimetableJson('null').valid).toBe(false);
       expect(validateTimetableJson('{}').error).toContain('"slots"');
       expect(validateTimetableJson('{"slots": []}').error).toContain('empty');
+      expect(validateTimetableJson('{"slots": [null]}').error).toContain('must be an object');
+      expect(validateTimetableJson('{"slots": [[]]}').error).toContain('must be an object');
       expect(
         validateTimetableJson(
           JSON.stringify({ slots: [{ day: 'Sunday', period_number: 1, subject_raw: 'DBMS' }] })
@@ -36,7 +38,19 @@ describe('jsonValidator', () => {
         validateTimetableJson(
           JSON.stringify({ slots: [{ day: 'Monday', period_number: 0, subject_raw: 'DBMS' }] })
         ).error
-      ).toContain('positive number');
+      ).toContain('positive whole number');
+      expect(
+        validateTimetableJson(
+          JSON.stringify({ slots: [{ day: 'Monday', period_number: 1.5, subject_raw: 'DBMS' }] })
+        ).error
+      ).toContain('positive whole number');
+      expect(
+        validateTimetableJson(
+          JSON.stringify({
+            slots: [{ day: 'Monday', period_number: 2, end_period_number: 1, subject_raw: 'DBMS' }],
+          })
+        ).error
+      ).toContain('end_period_number');
       expect(
         validateTimetableJson(
           JSON.stringify({ slots: [{ day: 'Monday', period_number: 1, subject_raw: 123 }] })

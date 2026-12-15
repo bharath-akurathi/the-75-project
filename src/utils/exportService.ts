@@ -9,8 +9,7 @@ import * as Haptics from 'expo-haptics';
 import * as Sharing from 'expo-sharing';
 import type { SQLiteDatabase } from 'expo-sqlite';
 import {
-  calculatePerSubject,
-  getSubjectAttendanceHistory,
+  loadAttendanceReport,
   type SubjectClassEntry,
 } from '@/database/calculations';
 import {
@@ -34,6 +33,7 @@ import {
 
 export interface CsvExportResult {
   filename: string;
+  uri?: string;
   shared: boolean;
 }
 
@@ -79,7 +79,7 @@ export async function loadFullAppDataSnapshot(
   db: SQLiteDatabase
 ): Promise<FullAppDataSnapshot> {
   const today = formatDate(new Date());
-  const [preferences, subjects, periodTimings, slots, examPeriods, exceptions, manualAdjustments] =
+  const [preferences, subjects, periodTimings, slots, examPeriods, exceptions, manualAdjustments, report] =
     await Promise.all([
       getPreferences(db),
       getAllSubjects(db),
@@ -88,22 +88,16 @@ export async function loadFullAppDataSnapshot(
       getExamPeriods(db),
       getExceptionsBetween(db, '0000-01-01', '9999-12-31'),
       getManualAdjustments(db),
+      loadAttendanceReport(db),
     ]);
 
-  const [subjectStats, historyBySubject] = await Promise.all([
-    preferences.semester_start
-      ? calculatePerSubject(db, preferences.semester_start)
-      : Promise.resolve([]),
-    getSubjectAttendanceHistory(db, preferences.semester_start),
-  ]);
-
-  const attendanceLog = flattenAttendanceLog(subjects, historyBySubject);
+  const attendanceLog = flattenAttendanceLog(subjects, report.historyBySubject);
 
   return {
     exportedAt: today,
     preferences,
     subjects,
-    subjectStats,
+    subjectStats: report.subjectResults,
     periodTimings,
     slots,
     examPeriods,
@@ -128,25 +122,34 @@ async function saveAndShareCsv(
     anchor.click();
     document.body.removeChild(anchor);
     URL.revokeObjectURL(url);
-    return { filename, shared: true };
+    return { filename, uri: undefined, shared: true };
   }
 
-  const file = new File(Paths.cache, filename);
+  const file = new File(Paths.document, filename);
   file.create({ intermediates: true, overwrite: true });
   file.write(csvContent, { encoding: 'utf8' });
 
-  const canShare = await Sharing.isAvailableAsync();
-  if (!canShare) {
-    return { filename, shared: false };
+  if (!file.exists) {
+    throw new Error(`Could not verify saved export file ${filename}.`);
   }
 
-  await Sharing.shareAsync(file.uri, {
-    mimeType: 'text/csv',
-    dialogTitle,
-    UTI: 'public.comma-separated-values-text',
-  });
+  const canShare = await Sharing.isAvailableAsync();
+  if (!canShare) {
+    return { filename, uri: file.uri, shared: false };
+  }
 
-  return { filename, shared: true };
+  try {
+    await Sharing.shareAsync(file.uri, {
+      mimeType: 'text/csv',
+      dialogTitle,
+      UTI: 'public.comma-separated-values-text',
+    });
+  } catch (shareErr) {
+    const detail = shareErr instanceof Error ? shareErr.message : 'Unable to open system share sheet.';
+    throw new Error(`Saved ${filename} to app documents (${file.uri}), but sharing failed: ${detail}`);
+  }
+
+  return { filename, uri: file.uri, shared: true };
 }
 
 /**
@@ -156,25 +159,28 @@ export async function exportSubjectsSummaryCsv(
   db: SQLiteDatabase
 ): Promise<CsvExportResult> {
   const today = formatDate(new Date());
-  const [preferences, subjects] = await Promise.all([
-    getPreferences(db),
+  const [subjects, report, allManualAdjustments] = await Promise.all([
     getAllSubjects(db),
+    loadAttendanceReport(db),
+    getManualAdjustments(db),
   ]);
 
   if (subjects.length === 0) {
     throw new Error('No subjects found to export.');
   }
 
-  const [stats, historyBySubject, manualAdjustments] = await Promise.all([
-    preferences.semester_start
-      ? calculatePerSubject(db, preferences.semester_start)
-      : Promise.resolve([]),
-    getSubjectAttendanceHistory(db, preferences.semester_start),
-    getManualAdjustments(db),
-  ]);
-
-  const attendanceLog = flattenAttendanceLog(subjects, historyBySubject);
-  const csv = buildSubjectsSummaryCsv(subjects, stats, attendanceLog, manualAdjustments);
+  const eligibleAdjustments = report.windowValid
+    ? allManualAdjustments.filter(
+        (a) => a.date >= report.effectiveStart && a.date <= report.effectiveEnd
+      )
+    : [];
+  const attendanceLog = flattenAttendanceLog(subjects, report.historyBySubject);
+  const csv = buildSubjectsSummaryCsv(
+    subjects,
+    report.subjectResults,
+    attendanceLog,
+    eligibleAdjustments
+  );
   return saveAndShareCsv(
     `the75-subjects-${today}.csv`,
     csv,
@@ -190,9 +196,10 @@ export async function exportSingleSubjectCsv(
   subjectId: number
 ): Promise<CsvExportResult> {
   const today = formatDate(new Date());
-  const [preferences, subjects] = await Promise.all([
-    getPreferences(db),
+  const [subjects, report, allSubjectAdjustments] = await Promise.all([
     getAllSubjects(db),
+    loadAttendanceReport(db),
+    getManualAdjustments(db, subjectId),
   ]);
 
   const subject = subjects.find((s) => s.id === subjectId);
@@ -200,22 +207,19 @@ export async function exportSingleSubjectCsv(
     throw new Error('Subject not found.');
   }
 
-  const [stats, historyBySubject, manualAdjustments] = await Promise.all([
-    preferences.semester_start
-      ? calculatePerSubject(db, preferences.semester_start)
-      : Promise.resolve([]),
-    getSubjectAttendanceHistory(db, preferences.semester_start),
-    getManualAdjustments(db, subjectId),
-  ]);
-
-  const stat = stats.find((s) => s.subjectId === subjectId);
-  const entries = historyBySubject[subjectId] ?? [];
+  const stat = report.subjectResults.find((s) => s.subjectId === subjectId);
+  const entries = report.historyBySubject[subjectId] ?? [];
+  const eligibleAdjustments = report.windowValid
+    ? allSubjectAdjustments.filter(
+        (a) => a.date >= report.effectiveStart && a.date <= report.effectiveEnd
+      )
+    : [];
   const safeSlug = subject.name
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-|-$/g, '') || `subject-${subjectId}`;
 
-  const csv = buildSingleSubjectCsv(subject, stat, entries, manualAdjustments);
+  const csv = buildSingleSubjectCsv(subject, stat, entries, eligibleAdjustments);
   return saveAndShareCsv(
     `the75-${safeSlug}-${today}.csv`,
     csv,
@@ -273,8 +277,8 @@ export async function runCsvExportWithFeedback(
     await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
     if (!result.shared) {
       Alert.alert(
-        'Export Saved',
-        `Saved ${result.filename} locally, though system file sharing is unavailable on this device.`
+        'Saved to App Documents',
+        `System file sharing is unavailable on this device. ${result.filename} was saved in app storage (${result.uri ?? result.filename}).`
       );
     }
   } catch (err) {

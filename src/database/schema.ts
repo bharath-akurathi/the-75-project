@@ -33,9 +33,16 @@ export const CREATE_TABLES_SQL = `
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     day_of_week TEXT NOT NULL CHECK(day_of_week IN ('Monday','Tuesday','Wednesday','Thursday','Friday','Saturday')),
     period_num INTEGER NOT NULL,
+    end_period_num INTEGER,
     subject_id INTEGER NOT NULL,
+    effective_from TEXT,
+    effective_to TEXT,
     FOREIGN KEY (subject_id) REFERENCES Subjects(id) ON DELETE CASCADE
   );
+
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_active_slot
+  ON TimetableSlots(day_of_week, period_num)
+  WHERE effective_to IS NULL;
 
   CREATE TABLE IF NOT EXISTS DailyExceptions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

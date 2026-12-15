@@ -7,6 +7,7 @@ import {
   MANUAL_ADJUSTMENT_META,
   calculateClassesNeeded,
   calculateSafeBunks,
+  formatAttendanceCsvPercentage,
   type SubjectClassEntry,
   type SubjectResult,
 } from '@/database/calculations';
@@ -84,9 +85,17 @@ function resolveSubjectRows(
     const held = stat ? stat.held : subject.manual_held_offset;
     const attended = stat ? stat.attended : subject.manual_attended_offset;
     const missed = held - attended;
-    const pct = stat ? stat.percentage : held > 0 ? (attended / held) * 100 : 100;
+    const percentage = formatAttendanceCsvPercentage(attended, held);
     const safeBunks = stat ? stat.safeBunks : calculateSafeBunks(attended, held);
     const classesNeeded = stat ? stat.classesNeeded : calculateClassesNeeded(attended, held);
+    const manualHeldOffset =
+      stat?.datedHeldDelta !== undefined
+        ? (stat.legacyHeldOffset ?? subject.manual_held_offset) + stat.datedHeldDelta
+        : subject.manual_held_offset;
+    const manualAttendedOffset =
+      stat?.datedAttendedDelta !== undefined
+        ? (stat.legacyAttendedOffset ?? subject.manual_attended_offset) + stat.datedAttendedDelta
+        : subject.manual_attended_offset;
 
     return {
       id: subject.id,
@@ -95,11 +104,11 @@ function resolveSubjectRows(
       held,
       attended,
       missed,
-      percentage: pct.toFixed(2),
+      percentage,
       safeBunks,
       classesNeeded,
-      manualHeldOffset: subject.manual_held_offset,
-      manualAttendedOffset: subject.manual_attended_offset,
+      manualHeldOffset,
+      manualAttendedOffset,
     };
   });
 }
@@ -108,7 +117,6 @@ function buildOverallSummaryRow(rows: ResolvedSubjectCsvRow[]): ResolvedSubjectC
   const held = rows.reduce((acc, row) => acc + row.held, 0);
   const attended = rows.reduce((acc, row) => acc + row.attended, 0);
   const missed = held - attended;
-  const pct = held > 0 ? (attended / held) * 100 : 100;
 
   return {
     id: 0,
@@ -117,7 +125,7 @@ function buildOverallSummaryRow(rows: ResolvedSubjectCsvRow[]): ResolvedSubjectC
     held,
     attended,
     missed,
-    percentage: pct.toFixed(2),
+    percentage: formatAttendanceCsvPercentage(attended, held),
     safeBunks: calculateSafeBunks(attended, held),
     classesNeeded: calculateClassesNeeded(attended, held),
     manualHeldOffset: rows.reduce((acc, row) => acc + row.manualHeldOffset, 0),
@@ -209,6 +217,11 @@ function appendAttendanceLogSection(
 
   for (const entry of attendanceLog) {
     const isManual = entry.source === 'manual';
+    const periodLabel = isManual
+      ? 'Manual'
+      : entry.endPeriodNum && entry.endPeriodNum > entry.periodNum
+        ? `${entry.periodNum}-${entry.endPeriodNum}`
+        : entry.periodNum;
     lines.push(
       toCsvRow([
         entry.subjectId,
@@ -216,7 +229,7 @@ function appendAttendanceLogSection(
         entry.subjectType ?? subjectTypesById?.get(entry.subjectId) ?? '',
         entry.date,
         entry.dayOfWeek,
-        isManual ? 'Manual' : entry.periodNum,
+        periodLabel,
         entry.startTime ?? '',
         entry.endTime ?? '',
         isManual ? (entry.actionLabel ?? entry.status) : entry.status,
@@ -368,7 +381,17 @@ export function buildEntireDataCsv(snapshot: FullAppDataSnapshot): string {
   lines.push(
     '',
     toCsvRow(['## TIMETABLE SLOTS']),
-    toCsvRow(['Slot ID', 'Day of Week', 'Period Number', 'Subject ID', 'Subject Name', 'Subject Type'])
+    toCsvRow([
+      'Slot ID',
+      'Day of Week',
+      'Period Number',
+      'End Period Number',
+      'Subject ID',
+      'Subject Name',
+      'Subject Type',
+      'Effective From',
+      'Effective To',
+    ])
   );
   for (const slot of snapshot.slots) {
     lines.push(
@@ -376,9 +399,12 @@ export function buildEntireDataCsv(snapshot: FullAppDataSnapshot): string {
         slot.id,
         slot.day_of_week,
         slot.period_num,
+        slot.end_period_num ?? '',
         slot.subject_id,
         slot.subject_name,
         slot.subject_type,
+        slot.effective_from ?? '',
+        slot.effective_to ?? '',
       ])
     );
   }

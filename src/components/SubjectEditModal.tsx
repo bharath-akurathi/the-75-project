@@ -29,7 +29,13 @@ import type {
 import { Colors } from '@/theme/colors';
 import { BorderRadius, Spacing } from '@/theme/spacing';
 import { Typography } from '@/theme/typography';
-import { formatDate, formatDateDisplay, getDayOfWeek, parseDate } from '@/utils/dateHelpers';
+import {
+  formatDate,
+  formatDateDisplay,
+  getDayOfWeek,
+  getEffectiveEndDateStr,
+  parseDate,
+} from '@/utils/dateHelpers';
 
 export type ManualAdjustmentPreset =
   | 'add_held'
@@ -152,6 +158,8 @@ interface SubjectEditModalProps {
   displayHeld: number;
   displayAttended: number;
   adjustments: ManualAdjustment[];
+  semesterStart?: string;
+  semesterEnd?: string;
   initialAction?: ManualAdjustmentPreset | null;
   onClose: () => void;
   onRename: (subjectId: number, newName: string) => Promise<void>;
@@ -169,6 +177,8 @@ export function SubjectEditModal({
   displayHeld,
   displayAttended,
   adjustments,
+  semesterStart = '',
+  semesterEnd = '',
   initialAction = null,
   onClose,
   onRename,
@@ -527,11 +537,17 @@ export function SubjectEditModal({
                   : adj.date;
                 const desc =
                   MANUAL_ADJUSTMENT_META[adj.action_type]?.description ?? adj.action_type;
+                const effectiveEnd = getEffectiveEndDateStr(semesterEnd, todayStr);
+                const outsideWindow =
+                  !semesterStart || adj.date < semesterStart || adj.date > effectiveEnd;
 
                 return (
                   <View key={adj.id} style={styles.adjustmentRow}>
                     <View style={styles.adjustmentRowInfo}>
-                      <Text style={styles.adjustmentDate}>{dateLabel}</Text>
+                      <Text style={styles.adjustmentDate}>
+                        {dateLabel}
+                        {outsideWindow ? ' (Outside semester)' : ''}
+                      </Text>
                       <Text style={styles.adjustmentDesc}>
                         {desc}
                         {adj.note ? ` · ${adj.note}` : ''}

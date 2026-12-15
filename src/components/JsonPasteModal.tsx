@@ -30,6 +30,7 @@ Return ONLY valid JSON, no markdown, no commentary, in this schema:
     {
       "day": "Monday",
       "period_number": 1,
+      "end_period_number": null,
       "subject_raw": "exactly as written on the timetable",
       "is_lab": false
     }
@@ -39,7 +40,7 @@ Return ONLY valid JSON, no markdown, no commentary, in this schema:
 Rules:
 - If a cell is empty, contains "...", "---", or indicates no class, set subject_raw to "---" (it will be skipped automatically).
 - Set "is_lab" to true if the subject is a lab/practical session.
-- Labs that span multiple periods: create ONE slot and set is_lab to true (the app handles the 3-hour duration automatically).
+- Attendance is tracked per session (1 lab session = 1 class). If a lab spans multiple consecutive periods (e.g. periods 2 to 3), create ONE slot with "period_number": 2, "end_period_number": 3, and "is_lab": true (leave "end_period_number" null for single-period classes).
 - Never invent a subject or period that isn't visible in the source.`;
 
 interface JsonPasteModalProps {

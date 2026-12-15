@@ -3,7 +3,7 @@
  */
 
 import React, { useState } from 'react';
-import { View, Text, TouchableOpacity, StyleSheet, Platform } from 'react-native';
+import { View, Text, TouchableOpacity, StyleSheet, Platform, Alert } from 'react-native';
 import { useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useSQLiteContext } from 'expo-sqlite';
@@ -35,8 +35,14 @@ export default function SemesterScreen() {
   };
 
   const handleContinue = async () => {
-    await setSemesterStart(db, formatDate(startDate));
-    await setSemesterEnd(db, formatDate(endDate));
+    const startStr = formatDate(startDate);
+    const endStr = formatDate(endDate);
+    if (startStr > endStr) {
+      Alert.alert('Invalid Dates', 'Semester start date cannot be after the semester end date.');
+      return;
+    }
+    await setSemesterStart(db, startStr);
+    await setSemesterEnd(db, endStr);
     router.push('/(onboarding)/periods');
   };
 
@@ -71,6 +77,9 @@ export default function SemesterScreen() {
               mode="date"
               display={Platform.OS === 'ios' ? 'spinner' : 'default'}
               onValueChange={handleStartDateChange}
+              onDismiss={() => {
+                if (Platform.OS === 'android') setShowStartPicker(false);
+              }}
               maximumDate={new Date()}
               themeVariant="dark"
             />
@@ -99,6 +108,9 @@ export default function SemesterScreen() {
               mode="date"
               display={Platform.OS === 'ios' ? 'spinner' : 'default'}
               onValueChange={handleEndDateChange}
+              onDismiss={() => {
+                if (Platform.OS === 'android') setShowEndPicker(false);
+              }}
               minimumDate={startDate}
               themeVariant="dark"
             />
