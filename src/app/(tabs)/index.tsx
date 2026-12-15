@@ -44,6 +44,8 @@ export default function TodayScreen() {
   const todayStr = formatDate(new Date());
   const dayOfWeek = getDayOfWeek(selectedDate);
   const dateStr = formatDate(selectedDate);
+  const activeDateRef = useRef(dateStr);
+  activeDateRef.current = dateStr;
   const isSunday = dayOfWeek === 'Sunday';
   const isViewingToday = isToday(selectedDate);
   const effectiveEndStr = getEffectiveEndDateStr(prefs?.semester_end, todayStr);
@@ -122,11 +124,16 @@ export default function TodayScreen() {
 
   const handleStatusChange = async (slot: TimetableSlotWithSubject, newStatus: PeriodStatus) => {
     if (!isDateSynced || isOutsideWindow) return;
+    const writeDate = loadedDateStr;
+    const writeSeq = requestSeqRef.current;
     if (newStatus === 'present') {
       // Remove exception (default is present)
-      await removeException(db, loadedDateStr, slot.period_num, slot.subject_id);
+      await removeException(db, writeDate, slot.period_num, slot.subject_id);
     } else {
-      await setException(db, loadedDateStr, slot.period_num, slot.subject_id, newStatus);
+      await setException(db, writeDate, slot.period_num, slot.subject_id, newStatus);
+    }
+    if (activeDateRef.current !== writeDate || requestSeqRef.current !== writeSeq) {
+      return;
     }
     await loadData();
   };

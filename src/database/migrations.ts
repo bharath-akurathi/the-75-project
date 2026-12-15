@@ -29,7 +29,61 @@ const REQUIRED_TIMETABLE_SLOT_COLUMNS = [
   'subject_id',
   'effective_from',
   'effective_to',
+  'needs_resolution',
 ];
+
+async function reconcileActiveSlotsBeforeIndexing(db: SQLiteDatabase): Promise<void> {
+  const activeRows = await db.getAllAsync<{
+    id: number;
+    day_of_week: string;
+    period_num: number;
+    end_period_num: number | null;
+    subject_id: number;
+  }>(
+    `SELECT id, day_of_week, period_num, end_period_num, subject_id
+     FROM TimetableSlots
+     WHERE effective_to IS NULL
+     ORDER BY id ASC;`
+  );
+
+  const seenExact = new Set<string>();
+  const duplicateIds: number[] = [];
+  const uniqueRows: typeof activeRows = [];
+
+  for (const row of activeRows) {
+    const endPeriod = row.end_period_num ?? row.period_num;
+    const key = `${row.day_of_week}|${row.period_num}|${endPeriod}|${row.subject_id}`;
+    if (seenExact.has(key)) {
+      duplicateIds.push(row.id);
+    } else {
+      seenExact.add(key);
+      uniqueRows.push(row);
+    }
+  }
+
+  for (const dupId of duplicateIds) {
+    await db.runAsync('DELETE FROM TimetableSlots WHERE id = ?;', [dupId]);
+  }
+
+  const conflictIds = new Set<number>();
+  for (let i = 0; i < uniqueRows.length; i++) {
+    for (let j = i + 1; j < uniqueRows.length; j++) {
+      const a = uniqueRows[i];
+      const b = uniqueRows[j];
+      if (a.day_of_week !== b.day_of_week) continue;
+      const aEnd = a.end_period_num ?? a.period_num;
+      const bEnd = b.end_period_num ?? b.period_num;
+      if (a.period_num <= bEnd && b.period_num <= aEnd) {
+        conflictIds.add(a.id);
+        conflictIds.add(b.id);
+      }
+    }
+  }
+
+  for (const conflictId of conflictIds) {
+    await db.runAsync('UPDATE TimetableSlots SET needs_resolution = 1 WHERE id = ?;', [conflictId]);
+  }
+}
 
 async function getTableColumns(db: SQLiteDatabase, tableName: string): Promise<Set<string>> {
   const rows = await db.getAllAsync<{ name: string }>(`PRAGMA table_info(${tableName});`);
@@ -166,6 +220,7 @@ export async function migrateDatabase(db: SQLiteDatabase): Promise<void> {
       await ensureColumn(db, 'TimetableSlots', 'end_period_num', 'INTEGER');
       await ensureColumn(db, 'TimetableSlots', 'effective_from', 'TEXT');
       await ensureColumn(db, 'TimetableSlots', 'effective_to', 'TEXT');
+      await ensureColumn(db, 'TimetableSlots', 'needs_resolution', 'INTEGER NOT NULL DEFAULT 0');
 
       // Reconcile v3 rows where dated ManualAdjustments were also added onto Subjects.manual_*_offset
       await db.runAsync(`
@@ -181,28 +236,38 @@ export async function migrateDatabase(db: SQLiteDatabase): Promise<void> {
         );
       `);
 
-      // Remove duplicate active slots on the same weekday+period before creating partial unique index
-      await db.runAsync(`
-        DELETE FROM TimetableSlots
-        WHERE effective_to IS NULL
-          AND id NOT IN (
-            SELECT MIN(id)
-            FROM TimetableSlots
-            WHERE effective_to IS NULL
-            GROUP BY day_of_week, period_num
-          );
-      `);
+      // Deduplicate identical rows only, preserving differing/overlapping subjects for user resolution
+      await reconcileActiveSlotsBeforeIndexing(db);
 
+      await db.execAsync('DROP INDEX IF EXISTS idx_unique_active_slot;');
       await db.execAsync(`
         CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_active_slot
         ON TimetableSlots(day_of_week, period_num)
-        WHERE effective_to IS NULL;
+        WHERE effective_to IS NULL AND needs_resolution = 0;
       `);
 
       await assertRequiredColumns(db, 'UserPreferences', REQUIRED_USER_PREF_COLUMNS);
       await assertRequiredColumns(db, 'Subjects', REQUIRED_SUBJECT_COLUMNS);
       await assertRequiredColumns(db, 'TimetableSlots', REQUIRED_TIMETABLE_SLOT_COLUMNS);
       await db.execAsync('PRAGMA user_version = 4;');
+    });
+  }
+
+  if (currentVersion <= 4) {
+    // V4 -> V5: Preserve legacy slot conflicts with needs_resolution instead of dropping subjects
+    await db.withTransactionAsync(async () => {
+      await ensureColumn(db, 'TimetableSlots', 'needs_resolution', 'INTEGER NOT NULL DEFAULT 0');
+      await reconcileActiveSlotsBeforeIndexing(db);
+
+      await db.execAsync('DROP INDEX IF EXISTS idx_unique_active_slot;');
+      await db.execAsync(`
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_active_slot
+        ON TimetableSlots(day_of_week, period_num)
+        WHERE effective_to IS NULL AND needs_resolution = 0;
+      `);
+
+      await assertRequiredColumns(db, 'TimetableSlots', REQUIRED_TIMETABLE_SLOT_COLUMNS);
+      await db.execAsync('PRAGMA user_version = 5;');
     });
   }
 

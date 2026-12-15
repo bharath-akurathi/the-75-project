@@ -27,8 +27,9 @@ import {
   getAllSubjects,
   getActiveSlots,
   addSlot,
-  deleteSlot,
+  deleteSlotWholeSemester,
   deleteSlotProspective,
+  resolveSlotConflict,
   importTimetableData,
   SlotConflictError,
   resetAllData,
@@ -61,9 +62,10 @@ export default function SettingsScreen() {
   // Date picker states
   const [showEndPicker, setShowEndPicker] = useState(false);
 
-  // Manual slot add state
+  // Manual slot add & schedule scope state
   const [showAddSlot, setShowAddSlot] = useState(false);
   const [showSchedule, setShowSchedule] = useState(false);
+  const [scheduleEditScope, setScheduleEditScope] = useState<'prospective' | 'retrospective'>('prospective');
   const [addSlotDay, setAddSlotDay] = useState('Monday');
   const [addSlotPeriod, setAddSlotPeriod] = useState('');
   const [addSlotSubjectId, setAddSlotSubjectId] = useState<number | null>(null);
@@ -123,10 +125,42 @@ export default function SettingsScreen() {
   };
 
 
+  const formatPeriodRangeLabel = (periodNum: number, endPeriodNum?: number | null) =>
+    endPeriodNum && endPeriodNum > periodNum ? `P${periodNum}-${endPeriodNum}` : `P${periodNum}`;
+
+  const handleResolveConflict = (slot: TimetableSlotWithSubject) => {
+    const periodLabel = formatPeriodRangeLabel(slot.period_num, slot.end_period_num);
+    Alert.alert(
+      'Resolve Schedule Conflict',
+      `Keep ${slot.subject_name} on ${slot.day_of_week} ${periodLabel} and remove overlapping conflicting subject(s)?`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'From Today Onward',
+          onPress: async () => {
+            await resolveSlotConflict(db, slot.id, 'prospective', formatDate(new Date()));
+            Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+            await loadData();
+          },
+        },
+        {
+          text: 'Whole Semester',
+          style: 'destructive',
+          onPress: async () => {
+            await resolveSlotConflict(db, slot.id, 'retrospective');
+            Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+            await loadData();
+          },
+        },
+      ]
+    );
+  };
+
   const handleDeleteSlot = (slot: TimetableSlotWithSubject) => {
+    const periodLabel = formatPeriodRangeLabel(slot.period_num, slot.end_period_num);
     Alert.alert(
       'Remove Weekly Slot',
-      `Remove ${slot.subject_name} (${slot.day_of_week} P${slot.period_num}) from your schedule?`,
+      `Remove ${slot.subject_name} (${slot.day_of_week} ${periodLabel}) from your schedule?`,
       [
         { text: 'Cancel', style: 'cancel' },
         {
@@ -141,7 +175,7 @@ export default function SettingsScreen() {
           text: 'Whole Semester',
           style: 'destructive',
           onPress: async () => {
-            await deleteSlot(db, slot.id);
+            await deleteSlotWholeSemester(db, slot.id);
             Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
             await loadData();
           },
@@ -167,9 +201,10 @@ export default function SettingsScreen() {
     }
 
     const today = formatDate(new Date());
+    const effectiveFrom = scheduleEditScope === 'prospective' ? today : null;
     try {
       await addSlot(db, addSlotDay, periodNum, addSlotSubjectId, {
-        effectiveFrom: today,
+        effectiveFrom,
       });
       setAddSlotPeriod('');
       setShowSchedule(true);
@@ -177,9 +212,10 @@ export default function SettingsScreen() {
       await loadData();
     } catch (error) {
       if (error instanceof SlotConflictError) {
+        const conflictLabel = formatPeriodRangeLabel(error.periodNum, error.endPeriodNum);
         Alert.alert(
           'Period Conflict',
-          `${error.day} Period ${error.periodNum} is currently assigned to ${error.existingSubjectName}. Replace it?`,
+          `${error.day} ${conflictLabel} overlaps with ${error.existingSubjectName}. Replace it?`,
           [
             { text: 'Cancel', style: 'cancel' },
             {
@@ -238,16 +274,20 @@ export default function SettingsScreen() {
       );
     };
 
+    const effectiveFrom = scheduleEditScope === 'prospective' ? today : null;
     try {
       const importRes = await importTimetableData(db, parsedData, {
-        effectiveFrom: today,
+        effectiveFrom,
         onConflict: 'fail',
       });
 
       if (importRes.conflicts.length > 0) {
         const preview = importRes.conflicts
           .slice(0, 3)
-          .map((c) => `${c.day} P${c.periodNum}: ${c.existingSubjectName} -> ${c.incomingSubjectName}`)
+          .map((c) => {
+            const incomingLabel = formatPeriodRangeLabel(c.periodNum, c.endPeriodNum);
+            return `${c.day} ${incomingLabel}: ${c.existingSubjectName} -> ${c.incomingSubjectName}`;
+          })
           .join('\n');
         Alert.alert(
           'Schedule Conflict',
@@ -490,6 +530,40 @@ export default function SettingsScreen() {
         {/* Timetable */}
         <Text style={styles.sectionLabel}>TIMETABLE ({slots.length} slots)</Text>
 
+        <View style={styles.scopeRow}>
+          <Text style={styles.scopeLabel}>Apply new additions:</Text>
+          <View style={styles.scopePills}>
+            <TouchableOpacity
+              style={[styles.dayChip, scheduleEditScope === 'prospective' && styles.dayChipActive]}
+              onPress={() => setScheduleEditScope('prospective')}
+            >
+              <Text style={[styles.dayChipText, scheduleEditScope === 'prospective' && styles.dayChipTextActive]}>
+                From Today
+              </Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[styles.dayChip, scheduleEditScope === 'retrospective' && styles.dayChipActive]}
+              onPress={() => setScheduleEditScope('retrospective')}
+            >
+              <Text style={[styles.dayChipText, scheduleEditScope === 'retrospective' && styles.dayChipTextActive]}>
+                Whole Semester
+              </Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+
+        {slots.some((s) => (s.needs_resolution ?? 0) === 1) && (
+          <TouchableOpacity
+            style={styles.conflictBanner}
+            onPress={() => setShowSchedule(true)}
+          >
+            <Ionicons name="warning-outline" size={18} color={Colors.amber} />
+            <Text style={styles.conflictBannerText}>
+              Overlapping legacy slots need resolution in Weekly Schedule.
+            </Text>
+          </TouchableOpacity>
+        )}
+
         <TouchableOpacity
           style={styles.importButton}
           onPress={() => setShowJsonModal(true)}
@@ -582,13 +656,25 @@ export default function SettingsScreen() {
                     {slotsByDay[day]
                       .sort((a, b) => a.period_num - b.period_num)
                       .map((slot) => (
-                        <View key={slot.id} style={styles.timetableSlot}>
+                        <View
+                          key={slot.id}
+                          style={[
+                            styles.timetableSlot,
+                            (slot.needs_resolution ?? 0) === 1 && styles.timetableSlotConflict,
+                          ]}
+                        >
                           <Text style={styles.timetableSlotPeriod}>
-                            {slot.end_period_num && slot.end_period_num > slot.period_num
-                              ? `P${slot.period_num}-${slot.end_period_num}`
-                              : `P${slot.period_num}`}
+                            {formatPeriodRangeLabel(slot.period_num, slot.end_period_num)}
                           </Text>
                           <Text style={styles.timetableSlotName} numberOfLines={1}>{slot.subject_name}</Text>
+                          {(slot.needs_resolution ?? 0) === 1 && (
+                            <TouchableOpacity
+                              style={styles.resolveButton}
+                              onPress={() => handleResolveConflict(slot)}
+                            >
+                              <Text style={styles.resolveButtonText}>Resolve</Text>
+                            </TouchableOpacity>
+                          )}
                           <TouchableOpacity onPress={() => handleDeleteSlot(slot)} hitSlop={8}>
                             <Ionicons name="close" size={16} color={Colors.dark.textMuted} />
                           </TouchableOpacity>
@@ -947,11 +1033,58 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: Colors.dark.border,
   },
+  timetableSlotConflict: {
+    borderColor: Colors.amber,
+  },
   timetableSlotPeriod: {
     fontSize: Typography.size.xs,
     fontWeight: Typography.weight.bold,
     color: Colors.rose,
-    width: 28,
+    minWidth: 38,
+  },
+  resolveButton: {
+    paddingHorizontal: Spacing.sm,
+    paddingVertical: 3,
+    borderRadius: BorderRadius.sm,
+    backgroundColor: 'rgba(245, 158, 11, 0.16)',
+    borderWidth: 1,
+    borderColor: Colors.amber,
+  },
+  resolveButtonText: {
+    fontSize: Typography.size.xs,
+    fontWeight: Typography.weight.semibold,
+    color: Colors.amber,
+  },
+  scopeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: Spacing.sm,
+    gap: Spacing.sm,
+  },
+  scopeLabel: {
+    fontSize: Typography.size.xs,
+    color: Colors.dark.textMuted,
+  },
+  scopePills: {
+    flexDirection: 'row',
+    gap: Spacing.xs,
+  },
+  conflictBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.sm,
+    backgroundColor: 'rgba(245, 158, 11, 0.12)',
+    borderWidth: 1,
+    borderColor: Colors.amber,
+    borderRadius: BorderRadius.md,
+    padding: Spacing.md,
+    marginBottom: Spacing.sm,
+  },
+  conflictBannerText: {
+    flex: 1,
+    fontSize: Typography.size.xs,
+    color: Colors.amber,
   },
   timetableSlotName: {
     fontSize: Typography.size.sm,

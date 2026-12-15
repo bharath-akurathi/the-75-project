@@ -177,6 +177,7 @@ export interface ScheduleSlotInput {
   end_time?: string;
   effective_from?: string | null;
   effective_to?: string | null;
+  needs_resolution?: number;
 }
 
 export interface ComputeAttendanceInput {
@@ -276,15 +277,36 @@ export function computeAttendanceReport({
 
       if (dayOfWeek !== 'Sunday' && !isExamDay) {
         const daySlots = slotsByDay[dayOfWeek] ?? [];
-        const seenPeriods = new Set<number>();
+        const occupiedPeriods = new Set<number>();
+        const seenConflictKeys = new Set<string>();
 
         for (const slot of daySlots) {
           if (slot.effective_from && dateStr < slot.effective_from) continue;
           if (slot.effective_to && dateStr > slot.effective_to) continue;
           if (!subjectById.has(slot.subject_id)) continue;
-          // Defend against pre-cleanup duplicate period rows on the same date
-          if (seenPeriods.has(slot.period_num)) continue;
-          seenPeriods.add(slot.period_num);
+
+          const startP = slot.period_num;
+          const endP =
+            slot.end_period_num != null && slot.end_period_num > startP ? slot.end_period_num : startP;
+
+          if ((slot.needs_resolution ?? 0) === 1) {
+            // Preserve conflicting legacy slots until resolved, deduping exact identical subject+period entries
+            const cKey = `${startP}|${endP}|${slot.subject_id}`;
+            if (seenConflictKeys.has(cKey)) continue;
+            seenConflictKeys.add(cKey);
+          } else {
+            let overlaps = false;
+            for (let p = startP; p <= endP; p++) {
+              if (occupiedPeriods.has(p)) {
+                overlaps = true;
+                break;
+              }
+            }
+            if (overlaps) continue;
+            for (let p = startP; p <= endP; p++) {
+              occupiedPeriods.add(p);
+            }
+          }
 
           const exStatus = exceptionMap.get(`${dateStr}|${slot.period_num}|${slot.subject_id}`);
           const status: ClassAttendanceStatus = exStatus ?? 'attended';

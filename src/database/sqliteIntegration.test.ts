@@ -10,12 +10,14 @@ import {
   deleteManualAdjustment,
   deleteSlot,
   deleteSlotProspective,
+  deleteSlotWholeSemester,
   getAllSlots,
   getAllSubjects,
   getPreferences,
   getSlotsForDay,
   importTimetableData,
   resetAllData,
+  resolveSlotConflict,
   setException,
   setOnboardingComplete,
   setSemesterEnd,
@@ -501,10 +503,10 @@ describe('A1-A5 Attendance Regression Suite (real SQLite)', () => {
 
       jest.restoreAllMocks();
 
-      // Retry succeeds, reaches user_version=4, repairs missing columns, deduplicates active slots, and keeps single exam
+      // Retry succeeds, reaches user_version=5, repairs missing columns, deduplicates active slots, and keeps single exam
       await migrateDatabase(db);
       await migrateDatabase(db); // Idempotent re-run
-      expect((await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version;'))?.user_version).toBe(4);
+      expect((await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version;'))?.user_version).toBe(5);
       expect(await db.getAllAsync('SELECT * FROM ExamPeriods;')).toHaveLength(1);
       expect(await db.getAllAsync('SELECT * FROM TimetableSlots;')).toHaveLength(1);
       expect(await db.getAllAsync('SELECT * FROM Subjects;')).toEqual([
@@ -514,6 +516,226 @@ describe('A1-A5 Attendance Regression Suite (real SQLite)', () => {
           manual_attended_offset: 0,
         }),
       ]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('Bug 1 regression: migration preserves conflicting legacy subjects for resolution while deduplicating identical ones', async () => {
+    const db = createInMemorySqliteDb();
+    try {
+      await db.execAsync(`
+        CREATE TABLE UserPreferences (
+          id INTEGER PRIMARY KEY NOT NULL DEFAULT 1,
+          calculation_mode TEXT NOT NULL DEFAULT 'aggregate',
+          semester_start TEXT NOT NULL DEFAULT '2026-12-09',
+          semester_end TEXT NOT NULL DEFAULT '2026-12-16',
+          onboarding_complete INTEGER NOT NULL DEFAULT 1
+        );
+        INSERT INTO UserPreferences (id) VALUES (1);
+        CREATE TABLE Subjects (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL,
+          type TEXT NOT NULL DEFAULT 'theory',
+          manual_held_offset INTEGER DEFAULT 0,
+          manual_attended_offset INTEGER DEFAULT 0
+        );
+        INSERT INTO Subjects (name, type) VALUES ('Subject A', 'theory');
+        INSERT INTO Subjects (name, type) VALUES ('Subject B', 'theory');
+        INSERT INTO Subjects (name, type) VALUES ('Subject C', 'theory');
+        CREATE TABLE PeriodTimings (
+          period_num INTEGER PRIMARY KEY,
+          start_time TEXT NOT NULL,
+          end_time TEXT NOT NULL
+        );
+        CREATE TABLE TimetableSlots (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          day_of_week TEXT NOT NULL,
+          period_num INTEGER NOT NULL,
+          end_period_num INTEGER,
+          subject_id INTEGER NOT NULL,
+          effective_from TEXT,
+          effective_to TEXT
+        );
+        INSERT INTO TimetableSlots (day_of_week, period_num, subject_id) VALUES ('Monday', 1, 1);
+        INSERT INTO TimetableSlots (day_of_week, period_num, subject_id) VALUES ('Monday', 1, 2);
+        INSERT INTO TimetableSlots (day_of_week, period_num, subject_id) VALUES ('Monday', 2, 3);
+        INSERT INTO TimetableSlots (day_of_week, period_num, subject_id) VALUES ('Monday', 2, 3);
+        CREATE TABLE DailyExceptions (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          date TEXT NOT NULL,
+          period_num INTEGER NOT NULL,
+          subject_id INTEGER NOT NULL,
+          status TEXT NOT NULL,
+          UNIQUE(date, period_num, subject_id)
+        );
+        CREATE TABLE ExamPeriods (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          start_date TEXT NOT NULL,
+          end_date TEXT NOT NULL,
+          label TEXT DEFAULT ''
+        );
+        PRAGMA user_version = 3;
+      `);
+
+      await migrateDatabase(db);
+      expect((await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version;'))?.user_version).toBe(5);
+
+      const slots = await getAllSlots(db);
+      // Duplicate Subject C on Mon P2 deduplicated to 1; conflicting Subject A and Subject B on Mon P1 both preserved
+      expect(slots).toHaveLength(3);
+      const slotA = slots.find((s) => s.subject_name === 'Subject A')!;
+      const slotB = slots.find((s) => s.subject_name === 'Subject B')!;
+      const slotC = slots.find((s) => s.subject_name === 'Subject C')!;
+      expect(slotA.needs_resolution).toBe(1);
+      expect(slotB.needs_resolution).toBe(1);
+      expect(slotC.needs_resolution).toBe(0);
+
+      // Before resolution, both Subject A and Subject B remain visible and non-discarded
+      const beforeStats = await calculatePerSubject(db);
+      expect(beforeStats.find((s) => s.subjectName === 'Subject A')?.held).toBe(1);
+      expect(beforeStats.find((s) => s.subjectName === 'Subject B')?.held).toBe(1);
+
+      // Resolving in favor of Subject B prospectively preserves A before 2026-12-14 and keeps B cleanly afterward
+      await resolveSlotConflict(db, slotB.id, 'prospective', '2026-12-14');
+      const resolvedSlots = await getAllSlots(db);
+      expect(resolvedSlots.find((s) => s.id === slotB.id)?.needs_resolution).toBe(0);
+      expect(resolvedSlots.find((s) => s.id === slotA.id)?.effective_to).toBe('2026-12-13');
+
+      // Also test retrospective conflict resolution on another pair of conflicting slots
+      await db.runAsync(
+        `INSERT INTO TimetableSlots (day_of_week, period_num, subject_id, needs_resolution) VALUES ('Tuesday', 1, 1, 1);`
+      );
+      await db.runAsync(
+        `INSERT INTO TimetableSlots (day_of_week, period_num, subject_id, needs_resolution) VALUES ('Tuesday', 1, 2, 1);`
+      );
+      const tueKeep = (await getAllSlots(db)).find(
+        (s) => s.day_of_week === 'Tuesday' && s.subject_name === 'Subject A'
+      )!;
+      await resolveSlotConflict(db, tueKeep.id, 'retrospective');
+      const tueSlotsAfter = (await getAllSlots(db)).filter((s) => s.day_of_week === 'Tuesday');
+      expect(tueSlotsAfter).toHaveLength(1);
+      expect(tueSlotsAfter[0]).toMatchObject({ id: tueKeep.id, needs_resolution: 0 });
+    } finally {
+      db.close();
+    }
+  });
+
+  it('Bug 2 regression: whole-semester replacement and deletion clean up earlier historical versions', async () => {
+    const db = createInMemorySqliteDb();
+    try {
+      await migrateDatabase(db);
+      await setSemesterStart(db, '2026-12-09');
+      await setSemesterEnd(db, '2026-12-16');
+
+      const idA = await addSubject(db, 'Subject A', 'theory');
+      const idB = await addSubject(db, 'Subject B', 'theory');
+      const idC = await addSubject(db, 'Subject C', 'theory');
+
+      // 1. Assign A to Wed P1
+      await addSlot(db, 'Wednesday', 1, idA);
+      // 2. Replace with B From Today Onward (Dec 16)
+      const slotBId = await addSlot(db, 'Wednesday', 1, idB, {
+        effectiveFrom: '2026-12-16',
+        onConflict: 'replace_prospective',
+      });
+      // 3. Replace with C for Whole Semester
+      const slotCId = await addSlot(db, 'Wednesday', 1, idC, {
+        effectiveFrom: null,
+        onConflict: 'replace_retrospective',
+      });
+
+      const slots = await getAllSlots(db);
+      expect(slots).toHaveLength(1);
+      expect(slots[0]).toMatchObject({ id: slotCId, subject_id: idC, effective_from: null, effective_to: null });
+
+      const stats = await calculatePerSubject(db);
+      expect(stats.find((s) => s.subjectId === idA)).toMatchObject({ attended: 0, held: 0 });
+      expect(stats.find((s) => s.subjectId === idB)).toMatchObject({ attended: 0, held: 0 });
+      expect(stats.find((s) => s.subjectId === idC)).toMatchObject({ attended: 2, held: 2 });
+
+      const history = await getSubjectAttendanceHistory(db);
+      expect(history[idC].map((e) => e.date)).toEqual(['2026-12-16', '2026-12-09']);
+      expect(history[idA] ?? []).toEqual([]);
+      expect(history[idB] ?? []).toEqual([]);
+
+      // Also verify non-conflicting whole-semester addition works on a free period
+      const tueSlotId = await addSlot(db, 'Tuesday', 2, idB, { effectiveFrom: null });
+      const tueSlot = (await getAllSlots(db)).find((s) => s.id === tueSlotId)!;
+      expect(tueSlot.effective_from).toBeNull();
+
+      // And whole-semester deletion after prospective replacement deletes all historical versions
+      await addSlot(db, 'Wednesday', 1, idB, {
+        effectiveFrom: '2026-12-16',
+        onConflict: 'replace_prospective',
+      });
+      const latestWedB = (await getAllSlots(db)).find(
+        (s) => s.day_of_week === 'Wednesday' && s.effective_to === null
+      )!;
+      expect(latestWedB.id).not.toBe(slotBId);
+      await deleteSlotWholeSemester(db, latestWedB.id);
+      const wedAfterDelete = (await getAllSlots(db)).filter((s) => s.day_of_week === 'Wednesday');
+      expect(wedAfterDelete).toHaveLength(0);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('Bug 3 regression: multi-period labs reject overlapping period ranges across imports and manual entry', async () => {
+    const db = createInMemorySqliteDb();
+    try {
+      await migrateDatabase(db);
+      await setSemesterStart(db, '2026-12-09');
+      await setSemesterEnd(db, '2026-12-16');
+
+      // Overlapping slots in same payload rejected atomically
+      const overlappingImport = validateTimetableJson(
+        JSON.stringify({
+          slots: [
+            { day: 'Wednesday', period_number: 1, end_period_number: 2, subject_raw: 'Lab', is_lab: true },
+            { day: 'Wednesday', period_number: 2, subject_raw: 'Mathematics', is_lab: false },
+          ],
+        })
+      ).data!;
+      await expect(importTimetableData(db, overlappingImport)).rejects.toThrow(/Conflicting overlapping slots/i);
+      expect(await getAllSlots(db)).toHaveLength(0);
+
+      // Import Lab P1-P2 first, then try importing Math P2
+      const labPayload = validateTimetableJson(
+        JSON.stringify({
+          slots: [{ day: 'Wednesday', period_number: 1, end_period_number: 2, subject_raw: 'Lab', is_lab: true }],
+        })
+      ).data!;
+      await importTimetableData(db, labPayload);
+
+      const mathPayload = validateTimetableJson(
+        JSON.stringify({
+          slots: [{ day: 'Wednesday', period_number: 2, subject_raw: 'Mathematics', is_lab: false }],
+        })
+      ).data!;
+      const conflictRes = await importTimetableData(db, mathPayload, { onConflict: 'fail' });
+      expect(conflictRes.addedSlots).toBe(0);
+      expect(conflictRes.conflicts).toHaveLength(1);
+      expect(conflictRes.conflicts[0]).toMatchObject({
+        day: 'Wednesday',
+        periodNum: 2,
+        existingSubjectName: 'Lab',
+        incomingSubjectName: 'Mathematics',
+      });
+
+      // Manual entry also rejects overlap in either direction (P2 inside P1-P2, and P1-P3 over P2)
+      const mathId = await addSubject(db, 'Mathematics', 'theory');
+      await expect(addSlot(db, 'Wednesday', 2, mathId)).rejects.toThrow(SlotConflictError);
+      await addSlot(db, 'Thursday', 2, mathId);
+      const labId = (await getAllSubjects(db)).find((s) => s.name === 'Lab')!.id;
+      await expect(
+        addSlot(db, 'Thursday', 1, labId, { endPeriodNum: 3 })
+      ).rejects.toThrow(SlotConflictError);
+
+      // Non-overlapping P3 on Wednesday succeeds cleanly:
+      // Lab (Wed P1-P2 x2) + Math (Wed P3 x2 + Thu P2 x1) = 5/5
+      await addSlot(db, 'Wednesday', 3, mathId);
+      expect(await calculateAggregate(db, '2026-12-09')).toMatchObject({ totalAttended: 5, totalHeld: 5 });
     } finally {
       db.close();
     }

@@ -44,6 +44,7 @@ export interface TimetableSlot {
   subject_id: number;
   effective_from: string | null;
   effective_to: string | null;
+  needs_resolution?: number;
 }
 
 export type SlotConflictResolution = 'fail' | 'replace_prospective' | 'replace_retrospective';
@@ -51,7 +52,10 @@ export type SlotConflictResolution = 'fail' | 'replace_prospective' | 'replace_r
 export interface TimetableConflict {
   day: string;
   periodNum: number;
+  endPeriodNum: number | null;
   existingSlotId: number;
+  existingPeriodNum: number;
+  existingEndPeriodNum: number | null;
   existingSubjectId: number;
   existingSubjectName: string;
   incomingSubjectName: string;
@@ -69,11 +73,31 @@ export class SlotConflictError extends Error {
   constructor(
     public readonly day: string,
     public readonly periodNum: number,
-    public readonly existingSubjectName: string
+    public readonly existingSubjectName: string,
+    public readonly endPeriodNum: number | null = null
   ) {
-    super(`${day} Period ${periodNum} is already assigned to ${existingSubjectName}.`);
+    const label =
+      endPeriodNum && endPeriodNum > periodNum
+        ? `Periods ${periodNum}-${endPeriodNum}`
+        : `Period ${periodNum}`;
+    super(`${day} ${label} overlaps with existing slot (${existingSubjectName}).`);
     this.name = 'SlotConflictError';
   }
+}
+
+export function doPeriodRangesOverlap(
+  startA: number,
+  endA: number | null | undefined,
+  startB: number,
+  endB: number | null | undefined
+): boolean {
+  const resolvedEndA = endA != null && endA > startA ? endA : startA;
+  const resolvedEndB = endB != null && endB > startB ? endB : startB;
+  return startA <= resolvedEndB && startB <= resolvedEndA;
+}
+
+function formatPeriodSpan(start: number, end: number | null | undefined): string {
+  return end != null && end > start ? `P${start}-${end}` : `P${start}`;
 }
 
 export interface TimetableSlotWithSubject extends TimetableSlot {
@@ -392,10 +416,67 @@ async function closeOrDeleteSlotForProspectiveChange(
   }
 
   const prevDate = getPreviousDateStr(effectiveDate);
-  await db.runAsync('UPDATE TimetableSlots SET effective_to = ? WHERE id = ?;', [
-    prevDate,
-    slotId,
-  ]);
+  await db.runAsync(
+    'UPDATE TimetableSlots SET effective_to = ?, needs_resolution = 0 WHERE id = ?;',
+    [prevDate, slotId]
+  );
+}
+
+async function deleteOverlappingSlotsForWholeSemester(
+  db: SQLiteDatabase,
+  dayOfWeek: string,
+  startPeriod: number,
+  endPeriod: number | null | undefined,
+  excludeSlotId?: number
+): Promise<number> {
+  const sameDaySlots = await db.getAllAsync<TimetableSlot>(
+    'SELECT * FROM TimetableSlots WHERE day_of_week = ?;',
+    [dayOfWeek]
+  );
+
+  let deletedCount = 0;
+  for (const row of sameDaySlots) {
+    if (excludeSlotId !== undefined && row.id === excludeSlotId) continue;
+    if (doPeriodRangesOverlap(startPeriod, endPeriod, row.period_num, row.end_period_num)) {
+      await db.runAsync('DELETE FROM TimetableSlots WHERE id = ?;', [row.id]);
+      deletedCount++;
+    }
+  }
+  return deletedCount;
+}
+
+async function refreshNeedsResolutionForDay(db: SQLiteDatabase, dayOfWeek: string): Promise<void> {
+  const active = await db.getAllAsync<TimetableSlot>(
+    'SELECT * FROM TimetableSlots WHERE day_of_week = ? AND effective_to IS NULL ORDER BY id ASC;',
+    [dayOfWeek]
+  );
+
+  const overlappingIds = new Set<number>();
+  for (let i = 0; i < active.length; i++) {
+    for (let j = i + 1; j < active.length; j++) {
+      if (
+        doPeriodRangesOverlap(
+          active[i].period_num,
+          active[i].end_period_num,
+          active[j].period_num,
+          active[j].end_period_num
+        )
+      ) {
+        overlappingIds.add(active[i].id);
+        overlappingIds.add(active[j].id);
+      }
+    }
+  }
+
+  for (const row of active) {
+    const nextFlag = overlappingIds.has(row.id) ? 1 : 0;
+    if ((row.needs_resolution ?? 0) !== nextFlag) {
+      await db.runAsync('UPDATE TimetableSlots SET needs_resolution = ? WHERE id = ?;', [
+        nextFlag,
+        row.id,
+      ]);
+    }
+  }
 }
 
 export async function addSlot(
@@ -410,60 +491,122 @@ export async function addSlot(
   }
 ): Promise<number> {
   const effectiveFrom = options?.effectiveFrom ?? null;
-  const endPeriodNum = options?.endPeriodNum ?? null;
+  const endPeriodNum =
+    options?.endPeriodNum != null && options.endPeriodNum > periodNum
+      ? options.endPeriodNum
+      : null;
   const onConflict = options?.onConflict ?? 'fail';
 
-  const existingActive = await db.getFirstAsync<TimetableSlotWithSubject>(
+  const activeOnDay = await db.getAllAsync<TimetableSlotWithSubject>(
     `${SLOT_WITH_SUBJECT_SELECT}
-     WHERE ts.day_of_week = ? AND ts.period_num = ? AND ts.effective_to IS NULL
-     LIMIT 1;`,
-    [dayOfWeek, periodNum]
+     WHERE ts.day_of_week = ? AND ts.effective_to IS NULL
+     ORDER BY ts.id ASC;`,
+    [dayOfWeek]
   );
 
-  if (existingActive) {
-    if (existingActive.subject_id === subjectId) {
-      if (endPeriodNum !== null && endPeriodNum !== existingActive.end_period_num) {
-        await db.runAsync('UPDATE TimetableSlots SET end_period_num = ? WHERE id = ?;', [
-          endPeriodNum,
-          existingActive.id,
-        ]);
-      }
-      return existingActive.id;
+  const overlappingActive = activeOnDay.filter((row) =>
+    doPeriodRangesOverlap(periodNum, endPeriodNum, row.period_num, row.end_period_num)
+  );
+
+  const isExactSameSlot =
+    overlappingActive.length === 1 &&
+    overlappingActive[0].subject_id === subjectId &&
+    overlappingActive[0].period_num === periodNum &&
+    (overlappingActive[0].end_period_num ?? null) === endPeriodNum &&
+    (overlappingActive[0].needs_resolution ?? 0) === 0;
+
+  if (isExactSameSlot) {
+    return overlappingActive[0].id;
+  }
+
+  if (overlappingActive.length > 0 && onConflict === 'fail') {
+    const names = Array.from(new Set(overlappingActive.map((s) => s.subject_name))).join(', ');
+    throw new SlotConflictError(dayOfWeek, periodNum, names, endPeriodNum);
+  }
+
+  // Also check closed historical slots when doing a whole-semester insertion with onConflict='fail'
+  if (overlappingActive.length === 0 && effectiveFrom === null && onConflict === 'fail') {
+    const allOnDay = await db.getAllAsync<TimetableSlotWithSubject>(
+      `${SLOT_WITH_SUBJECT_SELECT}
+       WHERE ts.day_of_week = ?;`,
+      [dayOfWeek]
+    );
+    const closedOverlaps = allOnDay.filter((row) =>
+      doPeriodRangesOverlap(periodNum, endPeriodNum, row.period_num, row.end_period_num)
+    );
+    if (closedOverlaps.length > 0) {
+      const names = Array.from(new Set(closedOverlaps.map((s) => s.subject_name))).join(', ');
+      throw new SlotConflictError(dayOfWeek, periodNum, names, endPeriodNum);
     }
+  }
 
-    if (onConflict === 'fail') {
-      throw new SlotConflictError(dayOfWeek, periodNum, existingActive.subject_name);
-    }
-
-    let newSlotId = 0;
-    await db.withTransactionAsync(async () => {
-      if (onConflict === 'replace_prospective') {
-        const changeDate = effectiveFrom ?? formatDate(new Date());
-        await closeOrDeleteSlotForProspectiveChange(db, existingActive.id, changeDate);
-      } else {
-        await db.runAsync('DELETE FROM TimetableSlots WHERE id = ?;', [existingActive.id]);
+  let newSlotId = 0;
+  await db.withTransactionAsync(async () => {
+    if (onConflict === 'replace_prospective') {
+      const changeDate = effectiveFrom ?? formatDate(new Date());
+      for (const existing of overlappingActive) {
+        await closeOrDeleteSlotForProspectiveChange(db, existing.id, changeDate);
       }
-
+      await refreshNeedsResolutionForDay(db, dayOfWeek);
       const result = await db.runAsync(
-        `INSERT INTO TimetableSlots (day_of_week, period_num, end_period_num, subject_id, effective_from, effective_to)
-         VALUES (?, ?, ?, ?, ?, NULL);`,
+        `INSERT INTO TimetableSlots (day_of_week, period_num, end_period_num, subject_id, effective_from, effective_to, needs_resolution)
+         VALUES (?, ?, ?, ?, ?, NULL, 0);`,
+        [dayOfWeek, periodNum, endPeriodNum, subjectId, changeDate]
+      );
+      newSlotId = result.lastInsertRowId;
+    } else if (onConflict === 'replace_retrospective') {
+      await deleteOverlappingSlotsForWholeSemester(db, dayOfWeek, periodNum, endPeriodNum);
+      await refreshNeedsResolutionForDay(db, dayOfWeek);
+      const result = await db.runAsync(
+        `INSERT INTO TimetableSlots (day_of_week, period_num, end_period_num, subject_id, effective_from, effective_to, needs_resolution)
+         VALUES (?, ?, ?, ?, NULL, NULL, 0);`,
+        [dayOfWeek, periodNum, endPeriodNum, subjectId]
+      );
+      newSlotId = result.lastInsertRowId;
+    } else {
+      const result = await db.runAsync(
+        `INSERT INTO TimetableSlots (day_of_week, period_num, end_period_num, subject_id, effective_from, effective_to, needs_resolution)
+         VALUES (?, ?, ?, ?, ?, NULL, 0);`,
         [dayOfWeek, periodNum, endPeriodNum, subjectId, effectiveFrom]
       );
       newSlotId = result.lastInsertRowId;
-    });
-    return newSlotId;
-  }
+    }
+  });
 
-  const result = await db.runAsync(
-    `INSERT INTO TimetableSlots (day_of_week, period_num, end_period_num, subject_id, effective_from, effective_to)
-     VALUES (?, ?, ?, ?, ?, NULL);`,
-    [dayOfWeek, periodNum, endPeriodNum, subjectId, effectiveFrom]
-  );
-  return result.lastInsertRowId;
+  return newSlotId;
 }
 
 export async function deleteSlot(db: SQLiteDatabase, id: number): Promise<void> {
+  const existing = await db.getFirstAsync<TimetableSlot>(
+    'SELECT * FROM TimetableSlots WHERE id = ?;',
+    [id]
+  );
   await db.runAsync('DELETE FROM TimetableSlots WHERE id = ?;', [id]);
+  if (existing) {
+    await refreshNeedsResolutionForDay(db, existing.day_of_week);
+  }
+}
+
+export async function deleteSlotWholeSemester(db: SQLiteDatabase, id: number): Promise<void> {
+  const target = await db.getFirstAsync<TimetableSlot>(
+    'SELECT * FROM TimetableSlots WHERE id = ?;',
+    [id]
+  );
+  if (!target) return;
+
+  await db.withTransactionAsync(async () => {
+    if ((target.needs_resolution ?? 0) === 1) {
+      await db.runAsync('DELETE FROM TimetableSlots WHERE id = ?;', [target.id]);
+    } else {
+      await deleteOverlappingSlotsForWholeSemester(
+        db,
+        target.day_of_week,
+        target.period_num,
+        target.end_period_num
+      );
+    }
+    await refreshNeedsResolutionForDay(db, target.day_of_week);
+  });
 }
 
 export async function deleteSlotProspective(
@@ -471,7 +614,65 @@ export async function deleteSlotProspective(
   id: number,
   effectiveDate: string = formatDate(new Date())
 ): Promise<void> {
+  const target = await db.getFirstAsync<TimetableSlot>(
+    'SELECT * FROM TimetableSlots WHERE id = ?;',
+    [id]
+  );
   await closeOrDeleteSlotForProspectiveChange(db, id, effectiveDate);
+  if (target) {
+    await refreshNeedsResolutionForDay(db, target.day_of_week);
+  }
+}
+
+export async function resolveSlotConflict(
+  db: SQLiteDatabase,
+  keepSlotId: number,
+  mode: 'prospective' | 'retrospective',
+  effectiveDate: string = formatDate(new Date())
+): Promise<void> {
+  const keepSlot = await db.getFirstAsync<TimetableSlot>(
+    'SELECT * FROM TimetableSlots WHERE id = ?;',
+    [keepSlotId]
+  );
+  if (!keepSlot) return;
+
+  await db.withTransactionAsync(async () => {
+    if (mode === 'retrospective') {
+      await deleteOverlappingSlotsForWholeSemester(
+        db,
+        keepSlot.day_of_week,
+        keepSlot.period_num,
+        keepSlot.end_period_num,
+        keepSlot.id
+      );
+      await db.runAsync(
+        'UPDATE TimetableSlots SET effective_from = NULL, effective_to = NULL, needs_resolution = 0 WHERE id = ?;',
+        [keepSlot.id]
+      );
+    } else {
+      const sameDayActive = await db.getAllAsync<TimetableSlot>(
+        'SELECT * FROM TimetableSlots WHERE day_of_week = ? AND effective_to IS NULL;',
+        [keepSlot.day_of_week]
+      );
+      for (const row of sameDayActive) {
+        if (row.id === keepSlot.id) continue;
+        if (
+          doPeriodRangesOverlap(
+            keepSlot.period_num,
+            keepSlot.end_period_num,
+            row.period_num,
+            row.end_period_num
+          )
+        ) {
+          await closeOrDeleteSlotForProspectiveChange(db, row.id, effectiveDate);
+        }
+      }
+      await db.runAsync('UPDATE TimetableSlots SET needs_resolution = 0 WHERE id = ?;', [
+        keepSlot.id,
+      ]);
+    }
+    await refreshNeedsResolutionForDay(db, keepSlot.day_of_week);
+  });
 }
 
 export async function deleteSlotByDayAndPeriod(
@@ -483,6 +684,7 @@ export async function deleteSlotByDayAndPeriod(
     'DELETE FROM TimetableSlots WHERE day_of_week = ? AND period_num = ?;',
     [dayOfWeek, periodNum]
   );
+  await refreshNeedsResolutionForDay(db, dayOfWeek);
 }
 
 export async function bulkInsertSlots(
@@ -498,8 +700,9 @@ export async function bulkInsertSlots(
 
 /**
  * Shared atomic timetable importer used by both Onboarding and Settings.
- * Validates internal payload consistency, resolves subjects case-insensitively,
- * detects period conflicts, and commits subjects and slots together idempotently.
+ * Validates internal payload period-range consistency, resolves subjects case-insensitively,
+ * detects overlapping period ranges against existing slots, reconciles historical versions
+ * on whole-semester replacements, and commits subjects and slots together idempotently.
  */
 export async function importTimetableData(
   db: SQLiteDatabase,
@@ -512,71 +715,126 @@ export async function importTimetableData(
   const effectiveFrom = options?.effectiveFrom ?? null;
   const onConflict = options?.onConflict ?? 'fail';
 
-  // Deduplicate exact identical slots and detect conflicting subjects inside the payload
-  const dedupedByKey = new Map<
-    string,
-    {
-      day: string;
-      period_number: number;
-      end_period_number: number | null;
-      subject_raw: string;
-      is_lab: boolean;
-    }
-  >();
+  interface NormalizedImportSlot {
+    day: string;
+    period_number: number;
+    end_period_number: number | null;
+    subject_raw: string;
+    is_lab: boolean;
+  }
 
-  for (const slot of data.slots) {
-    const key = `${slot.day}|${slot.period_number}`;
-    const existingPayload = dedupedByKey.get(key);
-    if (existingPayload) {
-      if (existingPayload.subject_raw.toLowerCase() !== slot.subject_raw.toLowerCase()) {
-        throw new Error(
-          `Conflicting subjects for ${slot.day} Period ${slot.period_number}: "${existingPayload.subject_raw}" and "${slot.subject_raw}".`
-        );
-      }
-      if (slot.is_lab) existingPayload.is_lab = true;
-      if (
-        slot.end_period_number !== undefined &&
-        (existingPayload.end_period_number === null ||
-          slot.end_period_number > existingPayload.end_period_number)
-      ) {
-        existingPayload.end_period_number = slot.end_period_number;
+  const normalizedSlots: NormalizedImportSlot[] = [];
+
+  for (const rawSlot of data.slots) {
+    const startP = rawSlot.period_number;
+    const endP =
+      rawSlot.end_period_number != null && rawSlot.end_period_number > startP
+        ? rawSlot.end_period_number
+        : null;
+    const trimmedName = rawSlot.subject_raw.trim();
+
+    const exactDuplicate = normalizedSlots.find(
+      (s) =>
+        s.day === rawSlot.day &&
+        s.period_number === startP &&
+        s.end_period_number === endP &&
+        s.subject_raw.toLowerCase() === trimmedName.toLowerCase()
+    );
+    if (exactDuplicate) {
+      if (rawSlot.is_lab) exactDuplicate.is_lab = true;
+      continue;
+    }
+
+    const overlappingPayload = normalizedSlots.find(
+      (s) =>
+        s.day === rawSlot.day &&
+        doPeriodRangesOverlap(startP, endP, s.period_number, s.end_period_number)
+    );
+    if (overlappingPayload) {
+      throw new Error(
+        `Conflicting overlapping slots on ${rawSlot.day}: "${overlappingPayload.subject_raw}" (${formatPeriodSpan(overlappingPayload.period_number, overlappingPayload.end_period_number)}) and "${trimmedName}" (${formatPeriodSpan(startP, endP)}).`
+      );
+    }
+
+    normalizedSlots.push({
+      day: rawSlot.day,
+      period_number: startP,
+      end_period_number: endP,
+      subject_raw: trimmedName,
+      is_lab: rawSlot.is_lab,
+    });
+  }
+
+  const existingSubjects = await getAllSubjects(db);
+  const activeSlots = await getActiveSlots(db);
+  const allSlots =
+    effectiveFrom === null && onConflict === 'fail' ? await getAllSlots(db) : [];
+
+  const conflicts: TimetableConflict[] = [];
+  for (const incoming of normalizedSlots) {
+    const overlappingActive = activeSlots.filter(
+      (active) =>
+        active.day_of_week === incoming.day &&
+        doPeriodRangesOverlap(
+          incoming.period_number,
+          incoming.end_period_number,
+          active.period_num,
+          active.end_period_num
+        )
+    );
+
+    if (overlappingActive.length > 0) {
+      const isExactIdempotentMatch =
+        overlappingActive.length === 1 &&
+        (overlappingActive[0].needs_resolution ?? 0) === 0 &&
+        overlappingActive[0].subject_name.trim().toLowerCase() ===
+          incoming.subject_raw.toLowerCase() &&
+        overlappingActive[0].period_num === incoming.period_number &&
+        (overlappingActive[0].end_period_num ?? null) === incoming.end_period_number;
+
+      if (!isExactIdempotentMatch) {
+        for (const existing of overlappingActive) {
+          conflicts.push({
+            day: incoming.day,
+            periodNum: incoming.period_number,
+            endPeriodNum: incoming.end_period_number,
+            existingSlotId: existing.id,
+            existingPeriodNum: existing.period_num,
+            existingEndPeriodNum: existing.end_period_num,
+            existingSubjectId: existing.subject_id,
+            existingSubjectName: existing.subject_name,
+            incomingSubjectName: incoming.subject_raw,
+          });
+        }
       }
       continue;
     }
 
-    dedupedByKey.set(key, {
-      day: slot.day,
-      period_number: slot.period_number,
-      end_period_number: slot.end_period_number ?? null,
-      subject_raw: slot.subject_raw.trim(),
-      is_lab: slot.is_lab,
-    });
-  }
-
-  const normalizedSlots = Array.from(dedupedByKey.values());
-  const existingSubjects = await getAllSubjects(db);
-  const activeSlots = await getActiveSlots(db);
-
-  const activeByKey = new Map<string, TimetableSlotWithSubject>();
-  for (const active of activeSlots) {
-    activeByKey.set(`${active.day_of_week}|${active.period_num}`, active);
-  }
-
-  const conflicts: TimetableConflict[] = [];
-  for (const incoming of normalizedSlots) {
-    const active = activeByKey.get(`${incoming.day}|${incoming.period_number}`);
-    if (
-      active &&
-      active.subject_name.trim().toLowerCase() !== incoming.subject_raw.toLowerCase()
-    ) {
-      conflicts.push({
-        day: incoming.day,
-        periodNum: incoming.period_number,
-        existingSlotId: active.id,
-        existingSubjectId: active.subject_id,
-        existingSubjectName: active.subject_name,
-        incomingSubjectName: incoming.subject_raw,
-      });
+    // Also catch historical closed versions when requesting whole-semester writes with fail policy
+    if (effectiveFrom === null && onConflict === 'fail') {
+      const overlappingHistorical = allSlots.filter(
+        (row) =>
+          row.day_of_week === incoming.day &&
+          doPeriodRangesOverlap(
+            incoming.period_number,
+            incoming.end_period_number,
+            row.period_num,
+            row.end_period_num
+          )
+      );
+      for (const existing of overlappingHistorical) {
+        conflicts.push({
+          day: incoming.day,
+          periodNum: incoming.period_number,
+          endPeriodNum: incoming.end_period_number,
+          existingSlotId: existing.id,
+          existingPeriodNum: existing.period_num,
+          existingEndPeriodNum: existing.end_period_num,
+          existingSubjectId: existing.subject_id,
+          existingSubjectName: existing.subject_name,
+          incomingSubjectName: incoming.subject_raw,
+        });
+      }
     }
   }
 
@@ -618,47 +876,78 @@ export async function importTimetableData(
       }
     }
 
+    const touchedDays = new Set<string>();
+
     for (const slot of normalizedSlots) {
       const subjectInfo = subjectMap.get(slot.subject_raw.toLowerCase());
       if (!subjectInfo) continue;
 
-      const existingActive = activeByKey.get(`${slot.day}|${slot.period_number}`);
-      if (existingActive) {
-        if (existingActive.subject_id === subjectInfo.id) {
-          if (
-            slot.end_period_number !== null &&
-            slot.end_period_number !== existingActive.end_period_num
-          ) {
-            await db.runAsync('UPDATE TimetableSlots SET end_period_num = ? WHERE id = ?;', [
-              slot.end_period_number,
-              existingActive.id,
-            ]);
-          }
-          skippedDuplicates++;
-          continue;
-        }
-
-        if (onConflict === 'replace_prospective') {
-          const changeDate = effectiveFrom ?? formatDate(new Date());
-          await closeOrDeleteSlotForProspectiveChange(db, existingActive.id, changeDate);
-        } else {
-          await db.runAsync('DELETE FROM TimetableSlots WHERE id = ?;', [existingActive.id]);
-        }
-        replacedSlots++;
-      }
-
-      await db.runAsync(
-        `INSERT INTO TimetableSlots (day_of_week, period_num, end_period_num, subject_id, effective_from, effective_to)
-         VALUES (?, ?, ?, ?, ?, NULL);`,
-        [
-          slot.day,
+      const currentActiveOnDay = await db.getAllAsync<TimetableSlot>(
+        'SELECT * FROM TimetableSlots WHERE day_of_week = ? AND effective_to IS NULL ORDER BY id ASC;',
+        [slot.day]
+      );
+      const overlappingActive = currentActiveOnDay.filter((row) =>
+        doPeriodRangesOverlap(
           slot.period_number,
           slot.end_period_number,
-          subjectInfo.id,
-          effectiveFrom,
-        ]
+          row.period_num,
+          row.end_period_num
+        )
       );
-      addedSlots++;
+
+      const isExactIdempotentMatch =
+        overlappingActive.length === 1 &&
+        (overlappingActive[0].needs_resolution ?? 0) === 0 &&
+        overlappingActive[0].subject_id === subjectInfo.id &&
+        overlappingActive[0].period_num === slot.period_number &&
+        (overlappingActive[0].end_period_num ?? null) === slot.end_period_number;
+
+      if (isExactIdempotentMatch) {
+        skippedDuplicates++;
+        continue;
+      }
+
+      if (onConflict === 'replace_retrospective') {
+        const deleted = await deleteOverlappingSlotsForWholeSemester(
+          db,
+          slot.day,
+          slot.period_number,
+          slot.end_period_number
+        );
+        if (deleted > 0) replacedSlots += deleted;
+        await db.runAsync(
+          `INSERT INTO TimetableSlots (day_of_week, period_num, end_period_num, subject_id, effective_from, effective_to, needs_resolution)
+           VALUES (?, ?, ?, ?, NULL, NULL, 0);`,
+          [slot.day, slot.period_number, slot.end_period_number, subjectInfo.id]
+        );
+        touchedDays.add(slot.day);
+        addedSlots++;
+      } else {
+        const changeDate = effectiveFrom ?? formatDate(new Date());
+        for (const existing of overlappingActive) {
+          await closeOrDeleteSlotForProspectiveChange(db, existing.id, changeDate);
+          replacedSlots++;
+        }
+        await db.runAsync(
+          `INSERT INTO TimetableSlots (day_of_week, period_num, end_period_num, subject_id, effective_from, effective_to, needs_resolution)
+           VALUES (?, ?, ?, ?, ?, NULL, 0);`,
+          [
+            slot.day,
+            slot.period_number,
+            slot.end_period_number,
+            subjectInfo.id,
+            overlappingActive.length > 0 && onConflict === 'replace_prospective'
+              ? changeDate
+              : effectiveFrom,
+          ]
+        );
+        touchedDays.add(slot.day);
+        addedSlots++;
+      }
+    }
+
+    for (const day of touchedDays) {
+      await refreshNeedsResolutionForDay(db, day);
     }
   });
 

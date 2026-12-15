@@ -4,8 +4,8 @@ The 75 Project is a mobile-first, offline-first attendance tracker built for JNT
 
 ## What's in v2
 
-- **Smart JSON Timetable Import:** Copy the built-in prompt, extract your weekly class schedule from an image with an LLM, and paste the JSON directly into the app. Imports validate strict whole-number periods, support per-session multi-period labs (`period_number` + optional `end_period_number`), stay idempotent on repeat imports, and prompt before overwriting conflicting slots.
-- **One-Tap Today Tracking & Versioned Schedules:** Opens scrolled to today inside `[semester_start, min(today, semester_end)]` with a quick-jump `"Today"` button, `LAB` badges with spanned period timings, auto-present defaults up to today/semester end, and Settings schedule edits that preserve prior weeks (**From Today Onward**) or apply to the **Whole Semester**.
+- **Smart JSON Timetable Import:** Copy the built-in prompt, extract your weekly class schedule from an image with an LLM, and paste the JSON directly into the app. Imports validate strict whole-number periods, support per-session multi-period labs (`period_number` + optional `end_period_number`), reject overlapping period ranges, stay idempotent on repeat imports, and prompt before overwriting conflicting slots.
+- **One-Tap Today Tracking & Versioned Schedules:** Opens scrolled to today inside `[semester_start, min(today, semester_end)]` with a quick-jump `"Today"` button, `LAB` badges with spanned period timings, auto-present defaults up to today/semester end, stale-date write protection, and Settings schedule additions/edits supporting both **From Today Onward** and **Whole Semester** scopes.
 - **Interactive Insights & Exact 75% Tracking:** Smooth animated circular SVG attendance gauge with a 75% threshold tick marker, **The Bunk Meter**, an `Aggregate | Per-Subject` header toggle, tap-through navigation to any subject's history, and exact integer eligibility (`4 * attended >= 3 * held`) with 2-decimal precision (`74.51%`, `75.00%`, `No classes held`).
 - **Per-Subject Class Log & Dated Edits:** Open the Edit Subject modal (from either the Edit icon or card `Held`/`Attended` `+/-` controls) to rename a subject or add/remove classes with an explicit date, status choice, and optional note. Dated edits respect the active semester window (while remaining allowed on exam/weekend dates), stay separate from legacy offsets, and appear cleanly in the Class Log without inflating class counts with correction events.
 - **CSV Data Export:** Exports `.csv` files durably to app document storage and opens the system share sheet (or reports the saved path when sharing is unavailable):
@@ -13,7 +13,7 @@ The 75 Project is a mobile-first, offline-first attendance tracker built for JNT
   - **All Subjects CSV:** Subject summaries, aggregate totals, and complete daily class history across every subject.
   - **Entire Data CSV:** Full backup including preferences, period timings, versioned weekly timetable (`Effective From`/`Effective To`), exam periods, daily exceptions, raw manual adjustments, subject summaries, and eligible class logs.
 - **Unlimited Exam Phases:** Pause scheduled attendance automatically during Midterms, Finals, or custom exam date ranges without deleting underlying daily exceptions (removing an exam cleanly restores prior exceptions).
-- **Adaptive Dark UI:** Clean dark theme with subtle haptic feedback, collapsible Weekly Schedule management in Settings, verified SQLite migrations (`user_version = 4`), and safe-area support across notched and edge-to-edge Android/iOS screens.
+- **Adaptive Dark UI:** Clean dark theme with subtle haptic feedback, collapsible Weekly Schedule management & conflict resolution in Settings, verified conflict-preserving SQLite migrations (`user_version = 5`), and safe-area support across notched and edge-to-edge Android/iOS screens.
 
 ## Running the App Locally
 

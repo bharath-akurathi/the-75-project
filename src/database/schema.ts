@@ -37,12 +37,13 @@ export const CREATE_TABLES_SQL = `
     subject_id INTEGER NOT NULL,
     effective_from TEXT,
     effective_to TEXT,
+    needs_resolution INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY (subject_id) REFERENCES Subjects(id) ON DELETE CASCADE
   );
 
   CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_active_slot
   ON TimetableSlots(day_of_week, period_num)
-  WHERE effective_to IS NULL;
+  WHERE effective_to IS NULL AND needs_resolution = 0;
 
   CREATE TABLE IF NOT EXISTS DailyExceptions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
