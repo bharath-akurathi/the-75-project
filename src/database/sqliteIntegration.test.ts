@@ -33,6 +33,7 @@ import {
   formatAttendanceCsvPercentage,
   formatAttendancePercentage,
   getSubjectAttendanceHistory,
+  getTodayStats,
   isAttendanceEligible,
 } from './calculations';
 import { validateTimetableJson } from '@/utils/jsonValidator';
@@ -738,6 +739,209 @@ describe('A1-A5 Attendance Regression Suite (real SQLite)', () => {
       expect(await calculateAggregate(db, '2026-12-09')).toMatchObject({ totalAttended: 5, totalHeld: 5 });
     } finally {
       db.close();
+    }
+  });
+
+  it('Remaining Bug 1 regression: prospective conflict resolution preserves historical absences and dashboard parity', async () => {
+    const db = createInMemorySqliteDb();
+    try {
+      await db.execAsync(`
+        CREATE TABLE UserPreferences (
+          id INTEGER PRIMARY KEY NOT NULL DEFAULT 1,
+          calculation_mode TEXT NOT NULL DEFAULT 'aggregate',
+          semester_start TEXT NOT NULL DEFAULT '2026-12-09',
+          semester_end TEXT NOT NULL DEFAULT '2026-12-16',
+          onboarding_complete INTEGER NOT NULL DEFAULT 1
+        );
+        INSERT INTO UserPreferences (id) VALUES (1);
+        CREATE TABLE Subjects (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL,
+          type TEXT NOT NULL DEFAULT 'theory',
+          manual_held_offset INTEGER DEFAULT 0,
+          manual_attended_offset INTEGER DEFAULT 0
+        );
+        INSERT INTO Subjects (name, type) VALUES ('Subject A', 'theory');
+        INSERT INTO Subjects (name, type) VALUES ('Subject B', 'theory');
+        CREATE TABLE PeriodTimings (
+          period_num INTEGER PRIMARY KEY,
+          start_time TEXT NOT NULL,
+          end_time TEXT NOT NULL
+        );
+        CREATE TABLE TimetableSlots (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          day_of_week TEXT NOT NULL,
+          period_num INTEGER NOT NULL,
+          end_period_num INTEGER,
+          subject_id INTEGER NOT NULL,
+          effective_from TEXT,
+          effective_to TEXT
+        );
+        INSERT INTO TimetableSlots (day_of_week, period_num, subject_id) VALUES ('Wednesday', 1, 1);
+        INSERT INTO TimetableSlots (day_of_week, period_num, subject_id) VALUES ('Wednesday', 1, 2);
+        CREATE TABLE DailyExceptions (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          date TEXT NOT NULL,
+          period_num INTEGER NOT NULL,
+          subject_id INTEGER NOT NULL,
+          status TEXT NOT NULL,
+          UNIQUE(date, period_num, subject_id)
+        );
+        INSERT INTO DailyExceptions (date, period_num, subject_id, status) VALUES ('2026-12-09', 1, 2, 'absent');
+        CREATE TABLE ExamPeriods (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          start_date TEXT NOT NULL,
+          end_date TEXT NOT NULL,
+          label TEXT DEFAULT ''
+        );
+        PRAGMA user_version = 3;
+      `);
+
+      await migrateDatabase(db);
+      const slotB = (await getAllSlots(db)).find((s) => s.subject_name === 'Subject B')!;
+
+      // Before resolution: Subject B is 1/2 (50.00%) and Dec 9 displays [Subject A, Subject B]
+      expect(await calculatePerSubject(db)).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ subjectName: 'Subject A', attended: 2, held: 2 }),
+          expect.objectContaining({ subjectName: 'Subject B', attended: 1, held: 2 }),
+        ])
+      );
+      expect((await getSlotsForDay(db, 'Wednesday', '2026-12-09')).map((s) => s.subject_name)).toEqual([
+        'Subject A',
+        'Subject B',
+      ]);
+
+      // Resolve Keep B -> From Today Onward (2026-12-16)
+      await resolveSlotConflict(db, slotB.id, 'prospective', '2026-12-16');
+
+      // Dec 16 displays ONLY B; Dec 9 preserves BOTH A and B with B's historical absence still counted
+      expect((await getSlotsForDay(db, 'Wednesday', '2026-12-16')).map((s) => s.subject_name)).toEqual([
+        'Subject B',
+      ]);
+      expect((await getSlotsForDay(db, 'Wednesday', '2026-12-09')).map((s) => s.subject_name)).toEqual([
+        'Subject A',
+        'Subject B',
+      ]);
+      expect(await getTodayStats(db, 'Wednesday', '2026-12-09')).toEqual({
+        totalClasses: 2,
+        attended: 1,
+        absent: 1,
+        cancelled: 0,
+      });
+
+      const statsAfter = await calculatePerSubject(db);
+      const statA = statsAfter.find((s) => s.subjectName === 'Subject A')!;
+      const statB = statsAfter.find((s) => s.subjectName === 'Subject B')!;
+      expect(statA).toMatchObject({ attended: 1, held: 1 });
+      expect(statB).toMatchObject({ attended: 1, held: 2 });
+      expect(formatAttendancePercentage(statB.attended, statB.held)).toBe('50.00%');
+
+      const history = await getSubjectAttendanceHistory(db);
+      expect(history[statB.subjectId].map((e) => ({ date: e.date, status: e.status }))).toEqual([
+        { date: '2026-12-16', status: 'attended' },
+        { date: '2026-12-09', status: 'absent' },
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('Remaining Bug 2 regression: whole-semester replacement works on the currently active subject (manual & JSON)', async () => {
+    // Path 1: Manual entry via addSlot
+    const manualDb = createInMemorySqliteDb();
+    try {
+      await migrateDatabase(manualDb);
+      await setSemesterStart(manualDb, '2026-12-09');
+      await setSemesterEnd(manualDb, '2026-12-16');
+
+      const idA = await addSubject(manualDb, 'Subject A', 'theory');
+      const idB = await addSubject(manualDb, 'Subject B', 'theory');
+
+      await addSlot(manualDb, 'Wednesday', 1, idA);
+      await addSlot(manualDb, 'Wednesday', 1, idB, {
+        effectiveFrom: '2026-12-16',
+        onConflict: 'replace_prospective',
+      });
+
+      // Asking for whole-semester coverage when B starts 2026-12-16 should surface conflict on fail policy
+      await expect(
+        addSlot(manualDb, 'Wednesday', 1, idB, { effectiveFrom: null, onConflict: 'fail' })
+      ).rejects.toThrow(SlotConflictError);
+
+      // Confirming whole-semester replacement removes historical A and makes B cover whole semester
+      await addSlot(manualDb, 'Wednesday', 1, idB, {
+        effectiveFrom: null,
+        onConflict: 'replace_retrospective',
+      });
+
+      expect(await getAllSlots(manualDb)).toEqual([
+        expect.objectContaining({ subject_id: idB, effective_from: null, effective_to: null }),
+      ]);
+      const manualStats = await calculatePerSubject(manualDb);
+      expect(manualStats.find((s) => s.subjectId === idA)).toMatchObject({ attended: 0, held: 0 });
+      expect(manualStats.find((s) => s.subjectId === idB)).toMatchObject({ attended: 2, held: 2 });
+    } finally {
+      manualDb.close();
+    }
+
+    // Path 2: JSON import via importTimetableData
+    const importDb = createInMemorySqliteDb();
+    try {
+      await migrateDatabase(importDb);
+      await setSemesterStart(importDb, '2026-12-09');
+      await setSemesterEnd(importDb, '2026-12-16');
+
+      const payloadA = validateTimetableJson(
+        JSON.stringify({
+          slots: [{ day: 'Wednesday', period_number: 1, subject_raw: 'Subject A', is_lab: false }],
+        })
+      ).data!;
+      const payloadB = validateTimetableJson(
+        JSON.stringify({
+          slots: [{ day: 'Wednesday', period_number: 1, subject_raw: 'Subject B', is_lab: false }],
+        })
+      ).data!;
+
+      await importTimetableData(importDb, payloadA);
+      await importTimetableData(importDb, payloadB, {
+        effectiveFrom: '2026-12-16',
+        onConflict: 'replace_prospective',
+      });
+
+      // Repeating "From Today" import stays idempotent without overwriting historical A
+      const repeatToday = await importTimetableData(importDb, payloadB, {
+        effectiveFrom: '2026-12-16',
+        onConflict: 'fail',
+      });
+      expect(repeatToday).toMatchObject({ addedSlots: 0, skippedDuplicates: 1, conflicts: [] });
+
+      // Importing B for the whole semester (effectiveFrom: null) surfaces conflict on fail policy
+      const failWhole = await importTimetableData(importDb, payloadB, {
+        effectiveFrom: null,
+        onConflict: 'fail',
+      });
+      expect(failWhole.addedSlots).toBe(0);
+      expect(failWhole.skippedDuplicates).toBe(0);
+      expect(failWhole.conflicts.length).toBeGreaterThanOrEqual(1);
+
+      // Confirming whole-semester replacement cleans A and replaces prospective B cleanly
+      const applyWhole = await importTimetableData(importDb, payloadB, {
+        effectiveFrom: null,
+        onConflict: 'replace_retrospective',
+      });
+      expect(applyWhole).toMatchObject({
+        addedSlots: 1,
+        skippedDuplicates: 0,
+        replacedSlots: 2,
+        conflicts: [],
+      });
+
+      const importStats = await calculatePerSubject(importDb);
+      expect(importStats.find((s) => s.subjectName === 'Subject A')).toMatchObject({ attended: 0, held: 0 });
+      expect(importStats.find((s) => s.subjectName === 'Subject B')).toMatchObject({ attended: 2, held: 2 });
+    } finally {
+      importDb.close();
     }
   });
 });

@@ -25,6 +25,7 @@ import {
   getEffectiveEndDateStr,
   parseDate,
 } from '@/utils/dateHelpers';
+import { selectEligibleSlotsForDay } from './slotEligibility';
 
 // ============================================================
 // Exact 75% Threshold & Display Formatting Helpers (A5)
@@ -258,9 +259,6 @@ export function computeAttendanceReport({
       if (!slotsByDay[slot.day_of_week]) slotsByDay[slot.day_of_week] = [];
       slotsByDay[slot.day_of_week].push(slot);
     }
-    for (const daySlots of Object.values(slotsByDay)) {
-      daySlots.sort((a, b) => a.period_num - b.period_num);
-    }
 
     const exceptionMap = new Map<string, DailyException['status']>();
     for (const ex of exceptions) {
@@ -276,37 +274,12 @@ export function computeAttendanceReport({
       );
 
       if (dayOfWeek !== 'Sunday' && !isExamDay) {
-        const daySlots = slotsByDay[dayOfWeek] ?? [];
-        const occupiedPeriods = new Set<number>();
-        const seenConflictKeys = new Set<string>();
+        const daySlots = (slotsByDay[dayOfWeek] ?? []).filter((slot) =>
+          subjectById.has(slot.subject_id)
+        );
+        const eligibleSlots = selectEligibleSlotsForDay(daySlots, dateStr);
 
-        for (const slot of daySlots) {
-          if (slot.effective_from && dateStr < slot.effective_from) continue;
-          if (slot.effective_to && dateStr > slot.effective_to) continue;
-          if (!subjectById.has(slot.subject_id)) continue;
-
-          const startP = slot.period_num;
-          const endP =
-            slot.end_period_num != null && slot.end_period_num > startP ? slot.end_period_num : startP;
-
-          if ((slot.needs_resolution ?? 0) === 1) {
-            // Preserve conflicting legacy slots until resolved, deduping exact identical subject+period entries
-            const cKey = `${startP}|${endP}|${slot.subject_id}`;
-            if (seenConflictKeys.has(cKey)) continue;
-            seenConflictKeys.add(cKey);
-          } else {
-            let overlaps = false;
-            for (let p = startP; p <= endP; p++) {
-              if (occupiedPeriods.has(p)) {
-                overlaps = true;
-                break;
-              }
-            }
-            if (overlaps) continue;
-            for (let p = startP; p <= endP; p++) {
-              occupiedPeriods.add(p);
-            }
-          }
+        for (const slot of eligibleSlots) {
 
           const exStatus = exceptionMap.get(`${dateStr}|${slot.period_num}|${slot.subject_id}`);
           const status: ClassAttendanceStatus = exStatus ?? 'attended';
@@ -552,17 +525,20 @@ export async function getTodayStats(
   dayOfWeek: string,
   todayDate: string
 ): Promise<TodayStats> {
-  const [slots, exceptions] = await Promise.all([
+  const [rawSlots, exceptions] = await Promise.all([
     db.getAllAsync<TimetableSlotWithSubject>(
       `SELECT ts.*, '' as subject_name, 'theory' as subject_type
        FROM TimetableSlots ts
        WHERE ts.day_of_week = ?
          AND (ts.effective_from IS NULL OR ts.effective_from <= ?)
-         AND (ts.effective_to IS NULL OR ts.effective_to >= ?);`,
+         AND (ts.effective_to IS NULL OR ts.effective_to >= ?)
+       ORDER BY ts.period_num, ts.id;`,
       [dayOfWeek, todayDate, todayDate]
     ),
     db.getAllAsync<DailyException>('SELECT * FROM DailyExceptions WHERE date = ?;', [todayDate]),
   ]);
+
+  const slots = selectEligibleSlotsForDay(rawSlots, todayDate);
 
   const exceptionMap = new Map<string, DailyException['status']>();
   for (const ex of exceptions) {
