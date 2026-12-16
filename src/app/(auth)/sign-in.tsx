@@ -155,7 +155,7 @@ export default function SignInScreen() {
           style={styles.linkButton}
         >
           <Text style={[styles.linkText, { color: colors.textSecondary }]}>
-            Don't have an account? <Text style={{ color: colors.primary }}>Sign up</Text>
+            Don&apos;t have an account? <Text style={{ color: colors.primary }}>Sign up</Text>
           </Text>
         </TouchableOpacity>
       </ScrollView>

@@ -14,18 +14,19 @@ Do this before writing application code for the next build. Each section ends wi
 
 ---
 
-## 2. Repo structure (monorepo)
-This is a single repository with two top-level directories, not two separate repos:
+## 2. Repo structure
+This is a single repository containing the Expo mobile app at the root alongside the FastAPI backend and Supabase migrations:
 ```
 the-75-project/
-├── backend/     ← FastAPI service (Section 8, 9)
-├── mobile/      ← Expo app
+├── backend/     ← FastAPI service (Section 7, 8)
+├── supabase/    ← Postgres schema & RLS SQL migrations (Section 3, 4)
+├── src/         ← Expo SDK 57 app (Offline Guest Mode + Supabase Sync)
 ├── .env.example
-└── CONTRIBUTING.md, SETUP.md, TESTING_AND_DEPLOYMENT.md
+└── documents/   ← CONTRIBUTING.md, SETUP.md, TESTING_AND_DEPLOYMENT.md
 ```
-Keeping both in one repo matters more than usual here: the schema, the API contract, and the client all need to stay in lockstep, and the migration work (SRS Section 6) touches both sides at once.
+Keeping all three in one repo keeps the SQLite schema, Postgres migrations, FastAPI contracts, and React Native client in lockstep.
 
-**Done when:** both `backend/` and `mobile/` exist with their own dependency manifests (`requirements.txt` / `pyproject.toml` and `package.json`), and a single `git clone` gets a contributor everything they need.
+**Done when:** `backend/requirements.txt` and root `package.json` install cleanly, and a single `git clone` gets a contributor everything they need. (Note: Guest/offline mode in the mobile app runs without Supabase or backend keys configured.)
 
 ---
 
@@ -221,7 +222,7 @@ Before this build ships to anyone already running V1 in production:
 ---
 
 ## 11. Final pre-development checklist
-- [ ] Monorepo structure in place (`backend/`, `mobile/`)
+- [ ] Repo structure verified (`backend/`, `supabase/`, root Expo `src/` app)
 - [ ] All tables have RLS enabled and tested via the anon key, not the SQL Editor
 - [ ] `service_role` key exists only in backend environment config, confirmed absent from any client bundle
 - [ ] Confirmed whether the Supabase project uses asymmetric (ES256) or legacy (HS256) JWT signing

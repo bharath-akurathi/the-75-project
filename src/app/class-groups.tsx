@@ -81,7 +81,7 @@ export default function ClassGroupsScreen() {
   };
 
   useEffect(() => {
-    loadGroups();
+    void Promise.resolve().then(() => loadGroups());
   }, []);
 
   const handleJoin = async () => {
@@ -240,7 +240,7 @@ export default function ClassGroupsScreen() {
           <ActivityIndicator size="large" color={colors.primary} style={{ marginTop: Spacing.xl }} />
         ) : myGroups.length === 0 ? (
           <Text style={[styles.description, { color: colors.textSecondary, textAlign: 'center', marginTop: Spacing.xl }]}>
-            You haven't joined any class groups yet.
+            You haven&apos;t joined any class groups yet.
           </Text>
         ) : (
           myGroups.map((group) => (

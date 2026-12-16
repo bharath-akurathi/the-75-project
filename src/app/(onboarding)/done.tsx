@@ -36,7 +36,7 @@ export default function DoneScreen() {
           <Ionicons name="checkmark-circle" size={72} color={Colors.success} />
         </View>
 
-        <Text style={styles.title}>You're All Set!</Text>
+        <Text style={styles.title}>You&apos;re All Set!</Text>
         <Text style={styles.subtitle}>
           Your timetable is ready. Start tracking your attendance today.
         </Text>

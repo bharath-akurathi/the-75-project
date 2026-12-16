@@ -3,7 +3,7 @@
 Thanks for helping build this. This doc is the whole process — short on purpose, since the goal is friends actually shipping PRs, not navigating bureaucracy.
 
 ## Getting set up
-Follow `SETUP.md` first — you'll need your own Supabase project (or access to the shared dev one), Google OAuth test access, and the two VLM keys before the app runs locally. Note this is a monorepo (`backend/` + `mobile/`, Section 2 of `SETUP.md`) — one clone gets you everything.
+Follow `documents/SETUP.md` first if you are configuring Supabase cloud sync, Google OAuth, or the AI VLM backend (the local Guest mode works out of the box without `.env` keys). This repository contains the Expo app at the root (`src/`) alongside `backend/` and `supabase/` — one clone gets you everything.
 
 ## Branching
 - `main` is protected — no direct pushes, everything lands via PR.
@@ -32,7 +32,7 @@ Every PR description should cover:
 - Be direct about problems, kind about how you say it. Nobody's shipping this for a grade.
 
 ## Code style
-- ESLint + Prettier on the `mobile/` side, `ruff`/`black` on the `backend/` side — config lives in the repo, run it before pushing.
+- `eslint --quiet src/` (Expo ESLint config) + `npm test` + `npx tsc --noEmit` on the Expo app at the root, and `ruff`/`black` on `backend/`.
 - Match the patterns already in the file you're editing over introducing a new one, unless you're proposing to change the pattern itself (open an issue for that first).
 
 ## Issues and labels

@@ -4,7 +4,7 @@
  * and CSV exports (all subjects or individual subject history).
  */
 
-import React, { useState, useCallback, useEffect } from 'react';
+import React, { useState, useCallback } from 'react';
 import {
   View,
   Text,
@@ -280,15 +280,16 @@ export default function ManageSubjectsScreen() {
   });
   const [hasSemesterStart, setHasSemesterStart] = useState(false);
   const [expandedSubjectId, setExpandedSubjectId] = useState<string | null>(null);
+  const [appliedSubjectId, setAppliedSubjectId] = useState<string | undefined>(undefined);
   const [historyFilter, setHistoryFilter] = useState<HistoryFilter>('all');
   const [showAllHistory, setShowAllHistory] = useState(false);
 
-  useEffect(() => {
-    if (!subjectId) return;
+  if (subjectId && subjectId !== appliedSubjectId) {
+    setAppliedSubjectId(subjectId);
     setExpandedSubjectId(subjectId);
     setHistoryFilter('all');
     setShowAllHistory(false);
-  }, [subjectId]);
+  }
 
   const [newSubjectName, setNewSubjectName] = useState('');
   const [editModalState, setEditModalState] = useState<{

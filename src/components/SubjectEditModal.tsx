@@ -4,7 +4,7 @@
  * and reviewing or undoing previous dated manual adjustments.
  */
 
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import {
   KeyboardAvoidingView,
   Modal,
@@ -190,21 +190,24 @@ export function SubjectEditModal({
   const [note, setNote] = useState('');
   const [savingName, setSavingName] = useState(false);
   const [savingAdjustment, setSavingAdjustment] = useState(false);
+  const [lastOpenKey, setLastOpenKey] = useState('');
 
-  useEffect(() => {
-    if (!visible || !subject) return;
-    setNameInput(subject.name);
+  const modalOpenKey = visible && subject ? `${subject.id}:${initialAction ?? 'none'}` : '';
+  if (modalOpenKey && modalOpenKey !== lastOpenKey) {
+    setLastOpenKey(modalOpenKey);
+    setNameInput(subject!.name);
     setSelectedPreset(initialAction ?? null);
     setSelectedDate(new Date());
     setShowDatePicker(false);
     setNote('');
-
     if (initialAction === 'remove_held' && displayAttended === 0 && displayHeld > 0) {
       setHeldOutcome('absent');
     } else {
       setHeldOutcome('attended');
     }
-  }, [visible, subject, initialAction, displayAttended, displayHeld]);
+  } else if (!modalOpenKey && lastOpenKey) {
+    setLastOpenKey('');
+  }
 
   if (!subject) return null;
 

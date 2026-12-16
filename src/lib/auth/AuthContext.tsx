@@ -87,7 +87,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   // Listen for auth state changes
   useEffect(() => {
     if (!isSupabaseConfigured) {
-      checkGuestMode();
+      void Promise.resolve().then(() => checkGuestMode());
       return;
     }
 

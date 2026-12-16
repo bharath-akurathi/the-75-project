@@ -71,7 +71,7 @@ This produces an installable `.apk`. Download it from the EAS dashboard and shar
 
 ### Option B — Play Console Internal Testing (optional, more polished)
 1. Google Play Developer account — one-time $25 USD fee.
-2. Build a release artifact: `eas build --platform android --profile production` (produces `.aab`).
+2. Build a release artifact: `eas build --platform android --profile production` (currently configured with `"buildType": "apk"` in `eas.json`; omit `buildType` to produce a Play Store `.aab`).
 3. Submit it: `eas submit -p android --profile production`.
 4. Share the tester opt-in link directly.
 

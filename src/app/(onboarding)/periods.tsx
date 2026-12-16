@@ -86,7 +86,7 @@ export default function PeriodsScreen() {
         <Text style={styles.stepLabel}>STEP 3 OF 4</Text>
         <Text style={styles.title}>Period Timings</Text>
         <Text style={styles.subtitle}>
-          Set the start and end times for each period. We've pre-filled common JNTUH timings.
+          Set the start and end times for each period. We&apos;ve pre-filled common JNTUH timings.
         </Text>
 
         {periods.map((period, index) => (

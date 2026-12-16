@@ -4,7 +4,7 @@
  * 3s undo toast, retroactive catch-up prompt, and extra class recording.
  */
 
-import React, { useState, useCallback, useRef } from 'react';
+import React, { useState, useCallback, useRef, useEffect } from 'react';
 import {
   View,
   Text,
@@ -96,7 +96,9 @@ export default function TodayScreen() {
   const dayOfWeek = getDayOfWeek(selectedDate);
   const dateStr = formatDate(selectedDate);
   const activeDateRef = useRef(dateStr);
-  activeDateRef.current = dateStr;
+  useEffect(() => {
+    activeDateRef.current = dateStr;
+  }, [dateStr]);
 
   const isSunday = dayOfWeek === 'Sunday';
   const isViewingToday = isToday(selectedDate);
@@ -123,7 +125,7 @@ export default function TodayScreen() {
     if (s.length > 0) {
       setSelectedSubjectId((prev) => prev ?? s[0].id);
     }
-  }, [db]);
+  }, [db, setSelectedSubjectId]);
 
   const loadData = useCallback(async () => {
     const requestId = ++requestSeqRef.current;
@@ -171,7 +173,7 @@ export default function TodayScreen() {
         setShowRetroactiveModal(true);
       }
     }
-  }, [db, dayOfWeek, dateStr]);
+  }, [db, dayOfWeek, dateStr, setShowRetroactiveModal]);
 
   useFocusEffect(
     useCallback(() => {
