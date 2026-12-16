@@ -1,6 +1,7 @@
 /**
- * The 75 Project — Settings Screen
- * Timetable editing, mode toggle, semester start, data management
+ * The 75 Project — Settings Screen (v3)
+ * Account/Guest controls, Class Groups & Evidence links, Appearance toggle,
+ * Calculation Mode, Semester Dates, Versioned Schedule Management, CSV Exports, & Reset.
  */
 
 import React, { useState, useCallback } from 'react';
@@ -14,18 +15,21 @@ import {
   TextInput,
   Platform,
 } from 'react-native';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useSQLiteContext } from 'expo-sqlite';
 import { useRouter, useFocusEffect } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import DateTimePicker from '@react-native-community/datetimepicker';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import * as Haptics from 'expo-haptics';
+import { useAuth } from '@/lib/auth/AuthContext';
+import { useTheme } from '@/lib/theme/ThemeContext';
 import {
   getPreferences,
   setCalculationMode,
   setSemesterStart as setSemesterStartDB,
   getAllSubjects,
   getActiveSlots,
+  addSubject,
   addSlot,
   deleteSlotWholeSemester,
   deleteSlotProspective,
@@ -33,10 +37,11 @@ import {
   importTimetableData,
   SlotConflictError,
   resetAllData,
-  getAllPeriodTimings,
   setSemesterEnd as setSemesterEndDB,
-} from '@/database/queries';
-import type { Subject, TimetableSlotWithSubject, UserPreferences, PeriodTiming } from '@/database/queries';
+  type Subject,
+  type TimetableSlotWithSubject,
+  type UserPreferences,
+} from '@/lib/database/queries';
 import { JsonPasteModal } from '@/components/JsonPasteModal';
 import { validateTimetableJson } from '@/utils/jsonValidator';
 import { formatDate, formatDateDisplay, parseDate } from '@/utils/dateHelpers';
@@ -49,37 +54,37 @@ import { Spacing, BorderRadius } from '@/theme/spacing';
 const DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
 export default function SettingsScreen() {
+  const { user, signOut } = useAuth();
+  const { mode: themeMode, setMode: setThemeMode } = useTheme();
   const db = useSQLiteContext();
-  const [prefs, setPrefs] = useState<UserPreferences | null>(null);
-  const [subjects, setSubjects] = useState<Subject[]>([]);
-  const [slots, setSlots] = useState<TimetableSlotWithSubject[]>([]);
-  const [timings, setTimings] = useState<PeriodTiming[]>([]);
-  const [showJsonModal, setShowJsonModal] = useState(false);
-  const [showDatePicker, setShowDatePicker] = useState(false);
   const router = useRouter();
   const insets = useSafeAreaInsets();
 
-  // Date picker states
+  const [prefs, setPrefs] = useState<UserPreferences | null>(null);
+  const [subjects, setSubjects] = useState<Subject[]>([]);
+  const [slots, setSlots] = useState<TimetableSlotWithSubject[]>([]);
+  const [showJsonModal, setShowJsonModal] = useState(false);
+  const [showDatePicker, setShowDatePicker] = useState(false);
   const [showEndPicker, setShowEndPicker] = useState(false);
 
-  // Manual slot add & schedule scope state
+  // Timetable editing & scope state
   const [showAddSlot, setShowAddSlot] = useState(false);
   const [showSchedule, setShowSchedule] = useState(false);
   const [scheduleEditScope, setScheduleEditScope] = useState<'prospective' | 'retrospective'>('prospective');
   const [addSlotDay, setAddSlotDay] = useState('Monday');
   const [addSlotPeriod, setAddSlotPeriod] = useState('');
-  const [addSlotSubjectId, setAddSlotSubjectId] = useState<number | null>(null);
+  const [addSlotSubjectName, setAddSlotSubjectName] = useState('');
   const [exportingKind, setExportingKind] = useState<'subjects' | 'entire' | null>(null);
 
   const loadData = useCallback(async () => {
-    const p = await getPreferences(db);
-    const s = await getAllSubjects(db);
-    const sl = await getActiveSlots(db);
-    const t = await getAllPeriodTimings(db);
+    const [p, s, sl] = await Promise.all([
+      getPreferences(db),
+      getAllSubjects(db),
+      getActiveSlots(db),
+    ]);
     setPrefs(p);
     setSubjects(s);
     setSlots(sl);
-    setTimings(t);
   }, [db]);
 
   useFocusEffect(
@@ -88,26 +93,46 @@ export default function SettingsScreen() {
     }, [loadData])
   );
 
-  // ============================================================
-  // Handlers
-  // ============================================================
+  const formatPeriodRangeLabel = (periodNum: number, endPeriodNum?: number | null) =>
+    endPeriodNum && endPeriodNum > periodNum ? `P${periodNum}-${endPeriodNum}` : `P${periodNum}`;
 
   const handleModeToggle = async () => {
     if (!prefs) return;
     const newMode = prefs.calculation_mode === 'aggregate' ? 'per_subject' : 'aggregate';
-    await setCalculationMode(db, newMode as 'aggregate' | 'per_subject');
+    await setCalculationMode(db, newMode);
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     await loadData();
+  };
+
+  const handleThemeCycle = () => {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    const next = themeMode === 'dark' ? 'light' : themeMode === 'light' ? 'system' : 'dark';
+    setThemeMode(next);
+  };
+
+  const handleSignOut = () => {
+    Alert.alert('Sign Out', 'Sign out of your account on this device?', [
+      { text: 'Cancel', style: 'cancel' },
+      {
+        text: 'Sign Out',
+        style: 'destructive',
+        onPress: async () => {
+          await signOut();
+          router.replace('/(auth)/welcome');
+        },
+      },
+    ]);
   };
 
   const handleDateChange = async (_event: unknown, selectedDate?: Date) => {
     if (Platform.OS === 'android') setShowDatePicker(false);
     if (selectedDate) {
-      if (prefs?.semester_end && formatDate(selectedDate) > prefs.semester_end) {
+      const nextStart = formatDate(selectedDate);
+      if (prefs?.semester_end && nextStart > prefs.semester_end) {
         Alert.alert('Invalid Date', 'Semester start date cannot be after end date.');
         return;
       }
-      await setSemesterStartDB(db, formatDate(selectedDate));
+      await setSemesterStartDB(db, nextStart);
       await loadData();
     }
   };
@@ -115,18 +140,15 @@ export default function SettingsScreen() {
   const handleEndDateChange = async (_event: unknown, selectedDate?: Date) => {
     if (Platform.OS === 'android') setShowEndPicker(false);
     if (selectedDate) {
-      if (prefs?.semester_start && formatDate(selectedDate) < prefs.semester_start) {
+      const nextEnd = formatDate(selectedDate);
+      if (prefs?.semester_start && nextEnd < prefs.semester_start) {
         Alert.alert('Invalid Date', 'Semester end date cannot be before start date.');
         return;
       }
-      await setSemesterEndDB(db, formatDate(selectedDate));
+      await setSemesterEndDB(db, nextEnd);
       await loadData();
     }
   };
-
-
-  const formatPeriodRangeLabel = (periodNum: number, endPeriodNum?: number | null) =>
-    endPeriodNum && endPeriodNum > periodNum ? `P${periodNum}-${endPeriodNum}` : `P${periodNum}`;
 
   const handleResolveConflict = (slot: TimetableSlotWithSubject) => {
     const periodLabel = formatPeriodRangeLabel(slot.period_num, slot.end_period_num);
@@ -185,9 +207,10 @@ export default function SettingsScreen() {
   };
 
   const handleAddSlot = async () => {
+    const trimmedName = addSlotSubjectName.trim();
     const trimmedPeriod = addSlotPeriod.trim();
-    if (!addSlotSubjectId || !trimmedPeriod) {
-      Alert.alert('Incomplete', 'Select a subject and enter a period number.');
+    if (!trimmedName || !trimmedPeriod) {
+      Alert.alert('Incomplete', 'Select or enter a subject and a period number.');
       return;
     }
     if (!/^\d+$/.test(trimmedPeriod)) {
@@ -200,13 +223,24 @@ export default function SettingsScreen() {
       return;
     }
 
+    const resolveOrCreateSubject = async (): Promise<string> => {
+      const latestSubjects = await getAllSubjects(db);
+      const existing = latestSubjects.find(
+        (s) => s.name.toLowerCase() === trimmedName.toLowerCase()
+      );
+      if (existing) return existing.id;
+      const isLab = trimmedName.toLowerCase().includes('lab');
+      return addSubject(db, trimmedName, isLab ? 'lab' : 'theory');
+    };
+
     const today = formatDate(new Date());
     const effectiveFrom = scheduleEditScope === 'prospective' ? today : null;
+
     try {
-      await addSlot(db, addSlotDay, periodNum, addSlotSubjectId, {
-        effectiveFrom,
-      });
+      const subjectId = await resolveOrCreateSubject();
+      await addSlot(db, addSlotDay, periodNum, subjectId, { effectiveFrom });
       setAddSlotPeriod('');
+      setAddSlotSubjectName('');
       setShowSchedule(true);
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
       await loadData();
@@ -221,11 +255,13 @@ export default function SettingsScreen() {
             {
               text: 'From Today Onward',
               onPress: async () => {
-                await addSlot(db, addSlotDay, periodNum, addSlotSubjectId, {
+                const sid = await resolveOrCreateSubject();
+                await addSlot(db, addSlotDay, periodNum, sid, {
                   effectiveFrom: today,
                   onConflict: 'replace_prospective',
                 });
                 setAddSlotPeriod('');
+                setAddSlotSubjectName('');
                 setShowSchedule(true);
                 await loadData();
               },
@@ -234,11 +270,13 @@ export default function SettingsScreen() {
               text: 'Whole Semester',
               style: 'destructive',
               onPress: async () => {
-                await addSlot(db, addSlotDay, periodNum, addSlotSubjectId, {
+                const sid = await resolveOrCreateSubject();
+                await addSlot(db, addSlotDay, periodNum, sid, {
                   effectiveFrom: null,
                   onConflict: 'replace_retrospective',
                 });
                 setAddSlotPeriod('');
+                setAddSlotSubjectName('');
                 setShowSchedule(true);
                 await loadData();
               },
@@ -260,10 +298,9 @@ export default function SettingsScreen() {
 
     const parsedData = result.data;
     const today = formatDate(new Date());
+    const effectiveFrom = scheduleEditScope === 'prospective' ? today : null;
 
-    const finishImport = async (
-      res: Awaited<ReturnType<typeof importTimetableData>>
-    ) => {
+    const finishImport = async (res: Awaited<ReturnType<typeof importTimetableData>>) => {
       setShowJsonModal(false);
       setShowSchedule(true);
       await loadData();
@@ -274,7 +311,6 @@ export default function SettingsScreen() {
       );
     };
 
-    const effectiveFrom = scheduleEditScope === 'prospective' ? today : null;
     try {
       const importRes = await importTimetableData(db, parsedData, {
         effectiveFrom,
@@ -291,7 +327,7 @@ export default function SettingsScreen() {
           .join('\n');
         Alert.alert(
           'Schedule Conflict',
-          `Some periods already have another subject:\n${preview}`,
+          `Some periods overlap with existing subjects:\n${preview}`,
           [
             { text: 'Cancel', style: 'cancel' },
             {
@@ -339,8 +375,8 @@ export default function SettingsScreen() {
 
   const handleResetAll = () => {
     Alert.alert(
-      '⚠️ Reset All Data',
-      'This will permanently delete ALL your data — timetable, subjects, and attendance records. This cannot be undone.',
+      'Reset All Data',
+      'This will permanently delete ALL your local data — timetable, subjects, and attendance records. This cannot be undone.',
       [
         { text: 'Cancel', style: 'cancel' },
         {
@@ -359,14 +395,12 @@ export default function SettingsScreen() {
                     try {
                       await resetAllData(db);
                       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
-                      if (router.canDismiss()) {
-                        router.dismissAll();
-                      }
+                      router.dismissAll();
                       router.replace('/(onboarding)/welcome');
                     } catch {
                       Alert.alert(
                         'Reset Failed',
-                        'Could not reset all data. Your previous data has been kept intact.'
+                        'Could not clear your local database. Existing data was preserved.'
                       );
                     }
                   },
@@ -379,7 +413,6 @@ export default function SettingsScreen() {
     );
   };
 
-  // Group slots by day
   const slotsByDay: Record<string, TimetableSlotWithSubject[]> = {};
   for (const slot of slots) {
     if (!slotsByDay[slot.day_of_week]) slotsByDay[slot.day_of_week] = [];
@@ -397,9 +430,50 @@ export default function SettingsScreen() {
 
       <ScrollView
         style={styles.content}
-        contentContainerStyle={[styles.contentInner, { paddingBottom: 40 + insets.bottom }]}
+        contentContainerStyle={[
+          styles.contentInner,
+          { paddingBottom: 40 + insets.bottom },
+        ]}
         showsVerticalScrollIndicator={false}
       >
+        {/* Account Status / Guest Mode */}
+        {!user ? (
+          <View style={styles.authUpgradeCard}>
+            <View style={styles.authUpgradeIcon}>
+              <Ionicons name="cloud-offline" size={24} color={Colors.amber} />
+            </View>
+            <View style={styles.authUpgradeText}>
+              <Text style={styles.authUpgradeTitle}>Guest Mode Active</Text>
+              <Text style={styles.authUpgradeSubtitle}>
+                Sign in to back up your data and join class groups.
+              </Text>
+            </View>
+            <TouchableOpacity
+              style={styles.authUpgradeButton}
+              onPress={() => router.push('/(auth)/welcome')}
+            >
+              <Text style={styles.authUpgradeButtonText}>Sign In</Text>
+            </TouchableOpacity>
+          </View>
+        ) : (
+          <View style={styles.settingCard}>
+            <View style={styles.settingInfo}>
+              <Ionicons name="cloud-done-outline" size={20} color={Colors.success} />
+              <View style={styles.settingTextContainer}>
+                <Text style={styles.settingTitle} numberOfLines={1}>
+                  {user.email || 'Signed In'}
+                </Text>
+                <Text style={styles.settingSubtitle}>Cloud sync enabled</Text>
+              </View>
+            </View>
+            <TouchableOpacity onPress={handleSignOut}>
+              <Text style={{ color: Colors.rose, fontSize: Typography.size.xs, fontWeight: Typography.weight.semibold }}>
+                Sign Out
+              </Text>
+            </TouchableOpacity>
+          </View>
+        )}
+
         {/* Calculation Mode */}
         <Text style={styles.sectionLabel}>CALCULATION MODE</Text>
         <TouchableOpacity style={styles.settingCard} onPress={handleModeToggle}>
@@ -412,19 +486,47 @@ export default function SettingsScreen() {
               <Text style={styles.settingSubtitle}>Tap to switch mode</Text>
             </View>
           </View>
-          <View style={[styles.modeBadge, {
-            backgroundColor: prefs?.calculation_mode === 'aggregate'
-              ? 'rgba(245, 158, 11, 0.15)' : 'rgba(225, 29, 72, 0.15)',
-          }]}>
-            <Text style={[styles.modeBadgeText, {
-              color: prefs?.calculation_mode === 'aggregate' ? Colors.amber : Colors.rose,
-            }]}>
+          <View
+            style={[
+              styles.modeBadge,
+              {
+                backgroundColor:
+                  prefs?.calculation_mode === 'aggregate'
+                    ? 'rgba(245, 158, 11, 0.15)'
+                    : 'rgba(225, 29, 72, 0.15)',
+              },
+            ]}
+          >
+            <Text
+              style={[
+                styles.modeBadgeText,
+                {
+                  color:
+                    prefs?.calculation_mode === 'aggregate' ? Colors.amber : Colors.rose,
+                },
+              ]}
+            >
               {prefs?.calculation_mode === 'aggregate' ? 'AGG' : 'SUB'}
             </Text>
           </View>
         </TouchableOpacity>
 
-        {/* Semester Start */}
+        {/* Appearance */}
+        <Text style={styles.sectionLabel}>APPEARANCE</Text>
+        <TouchableOpacity style={styles.settingCard} onPress={handleThemeCycle}>
+          <View style={styles.settingInfo}>
+            <Ionicons name="contrast-outline" size={20} color={Colors.amber} />
+            <View style={styles.settingTextContainer}>
+              <Text style={styles.settingTitle}>
+                Theme: {themeMode.charAt(0).toUpperCase() + themeMode.slice(1)}
+              </Text>
+              <Text style={styles.settingSubtitle}>Tap to cycle Dark / Light / System</Text>
+            </View>
+          </View>
+          <Ionicons name="chevron-forward" size={18} color={Colors.dark.textMuted} />
+        </TouchableOpacity>
+
+        {/* Semester Dates */}
         <Text style={styles.sectionLabel}>SEMESTER START</Text>
         <TouchableOpacity
           style={styles.settingCard}
@@ -460,7 +562,6 @@ export default function SettingsScreen() {
           </View>
         )}
 
-        {/* Semester End */}
         <Text style={styles.sectionLabel}>SEMESTER END</Text>
         <TouchableOpacity
           style={styles.settingCard}
@@ -496,9 +597,9 @@ export default function SettingsScreen() {
           </View>
         )}
 
-        {/* Navigation Section */}
-        <Text style={styles.sectionLabel}>CONFIGURATION</Text>
-        
+        {/* Configuration & v3 Collaboration Links */}
+        <Text style={styles.sectionLabel}>CONFIGURATION & COMMUNITY</Text>
+
         <TouchableOpacity
           style={styles.settingCard}
           onPress={() => router.push('/manage-exams')}
@@ -514,14 +615,42 @@ export default function SettingsScreen() {
         </TouchableOpacity>
 
         <TouchableOpacity
-          style={[styles.settingCard, { marginTop: Spacing.sm }]}
+          style={styles.settingCard}
           onPress={() => router.push('/manage-subjects')}
         >
           <View style={styles.settingInfo}>
             <Ionicons name="book-outline" size={20} color={Colors.rose} />
             <View style={styles.settingTextContainer}>
               <Text style={styles.settingTitle}>Manage Subjects</Text>
-              <Text style={styles.settingSubtitle}>Edit subjects & tweak manual classes</Text>
+              <Text style={styles.settingSubtitle}>Edit subjects, dated adjustments & class log</Text>
+            </View>
+          </View>
+          <Ionicons name="chevron-forward" size={18} color={Colors.dark.textMuted} />
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          style={styles.settingCard}
+          onPress={() => router.push('/class-groups')}
+        >
+          <View style={styles.settingInfo}>
+            <Ionicons name="people-outline" size={20} color={Colors.success} />
+            <View style={styles.settingTextContainer}>
+              <Text style={styles.settingTitle}>Class Groups</Text>
+              <Text style={styles.settingSubtitle}>Join or share section timetables</Text>
+            </View>
+          </View>
+          <Ionicons name="chevron-forward" size={18} color={Colors.dark.textMuted} />
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          style={styles.settingCard}
+          onPress={() => router.push('/evidence')}
+        >
+          <View style={styles.settingInfo}>
+            <Ionicons name="document-attach-outline" size={20} color={Colors.amber} />
+            <View style={styles.settingTextContainer}>
+              <Text style={styles.settingTitle}>Evidence Log</Text>
+              <Text style={styles.settingSubtitle}>Attach medical/OD notes to absences</Text>
             </View>
           </View>
           <Ionicons name="chevron-forward" size={18} color={Colors.dark.textMuted} />
@@ -534,18 +663,34 @@ export default function SettingsScreen() {
           <Text style={styles.scopeLabel}>Apply new additions:</Text>
           <View style={styles.scopePills}>
             <TouchableOpacity
-              style={[styles.dayChip, scheduleEditScope === 'prospective' && styles.dayChipActive]}
+              style={[
+                styles.dayChip,
+                scheduleEditScope === 'prospective' && styles.dayChipActive,
+              ]}
               onPress={() => setScheduleEditScope('prospective')}
             >
-              <Text style={[styles.dayChipText, scheduleEditScope === 'prospective' && styles.dayChipTextActive]}>
+              <Text
+                style={[
+                  styles.dayChipText,
+                  scheduleEditScope === 'prospective' && styles.dayChipTextActive,
+                ]}
+              >
                 From Today
               </Text>
             </TouchableOpacity>
             <TouchableOpacity
-              style={[styles.dayChip, scheduleEditScope === 'retrospective' && styles.dayChipActive]}
+              style={[
+                styles.dayChip,
+                scheduleEditScope === 'retrospective' && styles.dayChipActive,
+              ]}
               onPress={() => setScheduleEditScope('retrospective')}
             >
-              <Text style={[styles.dayChipText, scheduleEditScope === 'retrospective' && styles.dayChipTextActive]}>
+              <Text
+                style={[
+                  styles.dayChipText,
+                  scheduleEditScope === 'retrospective' && styles.dayChipTextActive,
+                ]}
+              >
                 Whole Semester
               </Text>
             </TouchableOpacity>
@@ -577,10 +722,12 @@ export default function SettingsScreen() {
           onPress={() => setShowAddSlot(!showAddSlot)}
         >
           <Ionicons name="add-circle-outline" size={18} color={Colors.rose} />
-          <Text style={[styles.importButtonText, { color: Colors.rose }]}>Add Slot Manually</Text>
+          <Text style={[styles.importButtonText, { color: Colors.rose }]}>
+            Add Slot Manually
+          </Text>
         </TouchableOpacity>
 
-        {showAddSlot && subjects.length > 0 && (
+        {showAddSlot && (
           <View style={styles.addSlotForm}>
             <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.dayChips}>
               {DAYS.map((day) => (
@@ -589,35 +736,62 @@ export default function SettingsScreen() {
                   style={[styles.dayChip, addSlotDay === day && styles.dayChipActive]}
                   onPress={() => setAddSlotDay(day)}
                 >
-                  <Text style={[styles.dayChipText, addSlotDay === day && styles.dayChipTextActive]}>
+                  <Text
+                    style={[styles.dayChipText, addSlotDay === day && styles.dayChipTextActive]}
+                  >
                     {day.slice(0, 3)}
                   </Text>
                 </TouchableOpacity>
               ))}
             </ScrollView>
 
-            <TextInput
-              style={styles.slotInput}
-              value={addSlotPeriod}
-              onChangeText={setAddSlotPeriod}
-              placeholder="Period #"
-              placeholderTextColor={Colors.dark.textMuted}
-              keyboardType="numeric"
-            />
+            <View style={{ flexDirection: 'row', gap: Spacing.md }}>
+              <TextInput
+                style={[styles.slotInput, { flex: 0.3 }]}
+                value={addSlotPeriod}
+                onChangeText={setAddSlotPeriod}
+                placeholder="Period #"
+                placeholderTextColor={Colors.dark.textMuted}
+                keyboardType="numeric"
+              />
+              <TextInput
+                style={[styles.slotInput, { flex: 0.7 }]}
+                value={addSlotSubjectName}
+                onChangeText={setAddSlotSubjectName}
+                placeholder="Subject Name"
+                placeholderTextColor={Colors.dark.textMuted}
+              />
+            </View>
 
-            <ScrollView horizontal showsHorizontalScrollIndicator={false} style={styles.subjectChips}>
-              {subjects.map((s) => (
-                <TouchableOpacity
-                  key={s.id}
-                  style={[styles.subjectChip, addSlotSubjectId === s.id && styles.subjectChipActive]}
-                  onPress={() => setAddSlotSubjectId(s.id)}
-                >
-                  <Text style={[styles.subjectChipText, addSlotSubjectId === s.id && styles.subjectChipTextActive]}>
-                    {s.name}
-                  </Text>
-                </TouchableOpacity>
-              ))}
-            </ScrollView>
+            {subjects.length > 0 && (
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                style={styles.subjectChips}
+              >
+                {subjects.map((s) => (
+                  <TouchableOpacity
+                    key={s.id}
+                    style={[
+                      styles.subjectChip,
+                      addSlotSubjectName.trim().toLowerCase() === s.name.toLowerCase() &&
+                        styles.subjectChipActive,
+                    ]}
+                    onPress={() => setAddSlotSubjectName(s.name)}
+                  >
+                    <Text
+                      style={[
+                        styles.subjectChipText,
+                        addSlotSubjectName.trim().toLowerCase() === s.name.toLowerCase() &&
+                          styles.subjectChipTextActive,
+                      ]}
+                    >
+                      {s.name}
+                    </Text>
+                  </TouchableOpacity>
+                ))}
+              </ScrollView>
+            )}
 
             <TouchableOpacity style={styles.addSlotButton} onPress={handleAddSlot}>
               <Text style={styles.addSlotButtonText}>Add Slot</Text>
@@ -625,7 +799,6 @@ export default function SettingsScreen() {
           </View>
         )}
 
-        {/* Collapsible Timetable Grid */}
         {slots.length > 0 && (
           <>
             <TouchableOpacity
@@ -650,7 +823,7 @@ export default function SettingsScreen() {
 
             {showSchedule && (
               <View style={styles.scheduleContainer}>
-                {DAYS.filter(d => slotsByDay[d]).map((day) => (
+                {DAYS.filter((d) => slotsByDay[d]).map((day) => (
                   <View key={day} style={styles.timetableDay}>
                     <Text style={styles.timetableDayLabel}>{day}</Text>
                     {slotsByDay[day]
@@ -666,7 +839,9 @@ export default function SettingsScreen() {
                           <Text style={styles.timetableSlotPeriod}>
                             {formatPeriodRangeLabel(slot.period_num, slot.end_period_num)}
                           </Text>
-                          <Text style={styles.timetableSlotName} numberOfLines={1}>{slot.subject_name}</Text>
+                          <Text style={styles.timetableSlotName} numberOfLines={1}>
+                            {slot.subject_name}
+                          </Text>
                           {(slot.needs_resolution ?? 0) === 1 && (
                             <TouchableOpacity
                               style={styles.resolveButton}
@@ -696,13 +871,13 @@ export default function SettingsScreen() {
           disabled={exportingKind !== null}
         >
           <View style={styles.settingInfo}>
-            <Ionicons name="document-text-outline" size={20} color={Colors.accent} />
+            <Ionicons name="document-text-outline" size={20} color={Colors.amber} />
             <View style={styles.settingTextContainer}>
-              <Text style={styles.settingTitle}>
-                {exportingKind === 'subjects' ? 'Exporting Subjects...' : 'Export All Subjects (CSV)'}
-              </Text>
+              <Text style={styles.settingTitle}>Export All Subjects (CSV)</Text>
               <Text style={styles.settingSubtitle}>
-                Summary stats & complete daily class log for all subjects
+                {exportingKind === 'subjects'
+                  ? 'Preparing CSV...'
+                  : 'Summary stats & complete daily class log'}
               </Text>
             </View>
           </View>
@@ -715,13 +890,13 @@ export default function SettingsScreen() {
           disabled={exportingKind !== null}
         >
           <View style={styles.settingInfo}>
-            <Ionicons name="download-outline" size={20} color={Colors.amber} />
+            <Ionicons name="archive-outline" size={20} color={Colors.rose} />
             <View style={styles.settingTextContainer}>
-              <Text style={styles.settingTitle}>
-                {exportingKind === 'entire' ? 'Exporting Entire Data...' : 'Export Entire Data (CSV)'}
-              </Text>
+              <Text style={styles.settingTitle}>Export Entire Data (CSV)</Text>
               <Text style={styles.settingSubtitle}>
-                Preferences, timetable, exams, exceptions & full class log
+                {exportingKind === 'entire'
+                  ? 'Preparing backup CSV...'
+                  : 'Full SQLite backup + full attendance logs'}
               </Text>
             </View>
           </View>
@@ -739,7 +914,7 @@ export default function SettingsScreen() {
 
         <View style={styles.versionInfo}>
           <Logo size={24} />
-          <Text style={styles.versionText}>The 75 Project v2</Text>
+          <Text style={styles.versionText}>The 75 Project v3.0</Text>
           <Text style={styles.versionSubtext}>MIT License • Built for JNTUH students</Text>
         </View>
       </ScrollView>
@@ -780,10 +955,45 @@ const styles = StyleSheet.create({
   },
   contentInner: {
     padding: Spacing.xl,
+    paddingBottom: 120,
   },
-  scheduleContainer: {
-    marginTop: Spacing.xs,
-    marginBottom: Spacing.sm,
+  authUpgradeCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: 'rgba(245, 158, 11, 0.1)',
+    borderRadius: BorderRadius.lg,
+    padding: Spacing.lg,
+    borderWidth: 1,
+    borderColor: 'rgba(245, 158, 11, 0.2)',
+    marginBottom: Spacing.lg,
+  },
+  authUpgradeIcon: {
+    marginRight: Spacing.md,
+  },
+  authUpgradeText: {
+    flex: 1,
+  },
+  authUpgradeTitle: {
+    fontSize: Typography.size.base,
+    fontWeight: Typography.weight.bold,
+    color: Colors.amber,
+  },
+  authUpgradeSubtitle: {
+    fontSize: Typography.size.xs,
+    color: Colors.dark.textMuted,
+    marginTop: 2,
+    marginRight: Spacing.sm,
+  },
+  authUpgradeButton: {
+    backgroundColor: Colors.amber,
+    paddingVertical: 8,
+    paddingHorizontal: 16,
+    borderRadius: BorderRadius.md,
+  },
+  authUpgradeButtonText: {
+    fontSize: Typography.size.sm,
+    fontWeight: Typography.weight.bold,
+    color: Colors.dark.bg,
   },
   sectionLabel: {
     fontSize: Typography.size.xs,
@@ -839,88 +1049,36 @@ const styles = StyleSheet.create({
     marginBottom: Spacing.md,
     overflow: 'hidden',
   },
-  subjectCard: {
-    backgroundColor: Colors.dark.bgCard,
-    borderRadius: BorderRadius.md,
-    paddingHorizontal: Spacing.base,
-    paddingVertical: Spacing.md,
-    marginBottom: Spacing.sm,
-    borderWidth: 1,
-    borderColor: Colors.dark.border,
-  },
-  subjectRow: {
+  scopeRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    marginBottom: Spacing.sm,
+    gap: Spacing.sm,
   },
-  subjectName: {
-    fontSize: Typography.size.base,
-    color: Colors.dark.text,
-    flex: 1,
-  },
-  subjectActions: {
-    flexDirection: 'row',
-    gap: Spacing.base,
-    alignItems: 'center',
-  },
-  manualAdjustments: {
-    flexDirection: 'row',
-    gap: Spacing.md,
-    marginTop: 4,
-  },
-  manualStat: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-  },
-  manualStatLabel: {
+  scopeLabel: {
     fontSize: Typography.size.xs,
     color: Colors.dark.textMuted,
   },
-  manualStatValue: {
-    fontSize: Typography.size.sm,
-    color: Colors.dark.text,
-    fontWeight: Typography.weight.semibold,
-    minWidth: 20,
-    textAlign: 'center',
+  scopePills: {
+    flexDirection: 'row',
+    gap: Spacing.xs,
   },
-  editRow: {
+  conflictBanner: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: Spacing.sm,
-  },
-  editInput: {
-    flex: 1,
-    fontSize: Typography.size.base,
-    color: Colors.dark.text,
-    backgroundColor: Colors.dark.bgElevated,
-    borderRadius: BorderRadius.sm,
-    paddingVertical: 4,
-    paddingHorizontal: Spacing.sm,
-  },
-  addSubjectRow: {
-    flexDirection: 'row',
-    gap: Spacing.sm,
-    marginBottom: Spacing.base,
-  },
-  addSubjectInput: {
-    flex: 1,
-    backgroundColor: Colors.dark.bgCard,
-    borderRadius: BorderRadius.md,
-    paddingVertical: Spacing.md,
-    paddingHorizontal: Spacing.base,
-    fontSize: Typography.size.base,
-    color: Colors.dark.text,
+    backgroundColor: 'rgba(245, 158, 11, 0.12)',
     borderWidth: 1,
-    borderColor: Colors.dark.border,
-  },
-  addSubjectButton: {
-    width: 44,
-    height: 44,
+    borderColor: Colors.amber,
     borderRadius: BorderRadius.md,
-    backgroundColor: Colors.amber,
-    alignItems: 'center',
-    justifyContent: 'center',
+    padding: Spacing.md,
+    marginBottom: Spacing.sm,
+  },
+  conflictBannerText: {
+    flex: 1,
+    fontSize: Typography.size.xs,
+    color: Colors.amber,
   },
   importButton: {
     flexDirection: 'row',
@@ -935,14 +1093,14 @@ const styles = StyleSheet.create({
   },
   importButtonText: {
     fontSize: Typography.size.sm,
-    fontWeight: Typography.weight.medium,
+    fontWeight: Typography.weight.semibold,
     color: Colors.amber,
   },
   addSlotForm: {
     backgroundColor: Colors.dark.bgCard,
     borderRadius: BorderRadius.lg,
     padding: Spacing.base,
-    marginBottom: Spacing.base,
+    marginBottom: Spacing.md,
     borderWidth: 1,
     borderColor: Colors.dark.border,
     gap: Spacing.md,
@@ -1010,6 +1168,9 @@ const styles = StyleSheet.create({
     fontWeight: Typography.weight.semibold,
     color: '#fff',
   },
+  scheduleContainer: {
+    marginTop: Spacing.sm,
+  },
   timetableDay: {
     marginBottom: Spacing.base,
   },
@@ -1042,6 +1203,11 @@ const styles = StyleSheet.create({
     color: Colors.rose,
     minWidth: 38,
   },
+  timetableSlotName: {
+    fontSize: Typography.size.sm,
+    color: Colors.dark.text,
+    flex: 1,
+  },
   resolveButton: {
     paddingHorizontal: Spacing.sm,
     paddingVertical: 3,
@@ -1054,42 +1220,6 @@ const styles = StyleSheet.create({
     fontSize: Typography.size.xs,
     fontWeight: Typography.weight.semibold,
     color: Colors.amber,
-  },
-  scopeRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    marginBottom: Spacing.sm,
-    gap: Spacing.sm,
-  },
-  scopeLabel: {
-    fontSize: Typography.size.xs,
-    color: Colors.dark.textMuted,
-  },
-  scopePills: {
-    flexDirection: 'row',
-    gap: Spacing.xs,
-  },
-  conflictBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: Spacing.sm,
-    backgroundColor: 'rgba(245, 158, 11, 0.12)',
-    borderWidth: 1,
-    borderColor: Colors.amber,
-    borderRadius: BorderRadius.md,
-    padding: Spacing.md,
-    marginBottom: Spacing.sm,
-  },
-  conflictBannerText: {
-    flex: 1,
-    fontSize: Typography.size.xs,
-    color: Colors.amber,
-  },
-  timetableSlotName: {
-    fontSize: Typography.size.sm,
-    color: Colors.dark.text,
-    flex: 1,
   },
   dangerButton: {
     flexDirection: 'row',

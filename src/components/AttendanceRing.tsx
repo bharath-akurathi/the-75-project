@@ -15,7 +15,7 @@ import Svg, { Circle, Line } from 'react-native-svg';
 import {
   formatAttendancePercentage,
   isAttendanceEligible,
-} from '@/database/calculations';
+} from '@/lib/database/calculations';
 import { Colors } from '@/theme/colors';
 import { Typography } from '@/theme/typography';
 
@@ -31,9 +31,6 @@ interface AttendanceRingProps {
   sublabel?: string;
 }
 
-/**
- * Renders a circular attendance percentage gauge with a 75% threshold marker.
- */
 export function AttendanceRing({
   percentage,
   attended,
@@ -79,7 +76,6 @@ export function AttendanceRing({
     strokeDashoffset: circumference * (1 - progress.value),
   }));
 
-  // Radial tick mark at 75% (starting from top -90deg -> 180deg = 9 o'clock)
   const thresholdAngleRad = ((0.75 * 360 - 90) * Math.PI) / 180;
   const tickInnerR = radius - strokeWidth * 0.55;
   const tickOuterR = radius + strokeWidth * 0.55;
@@ -170,6 +166,6 @@ const styles = StyleSheet.create({
   sublabel: {
     fontSize: Typography.size.xs,
     color: Colors.dark.textMuted,
-    marginTop: 2,
+    marginTop: 1,
   },
 });

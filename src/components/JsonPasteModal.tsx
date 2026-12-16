@@ -1,6 +1,6 @@
 /**
  * The 75 Project — JSON Paste Modal
- * Modal for pasting LLM-generated timetable JSON
+ * Modal for pasting LLM-generated timetable JSON with per-session lab prompt
  */
 
 import React, { useState } from 'react';
@@ -84,7 +84,6 @@ export function JsonPasteModal({ visible, onClose, onImport }: JsonPasteModalPro
         </View>
 
         <ScrollView style={styles.content} showsVerticalScrollIndicator={false}>
-          {/* Step 1: Copy prompt */}
           <View style={styles.stepContainer}>
             <View style={styles.stepHeader}>
               <View style={styles.stepBadge}>
@@ -114,7 +113,6 @@ export function JsonPasteModal({ visible, onClose, onImport }: JsonPasteModalPro
             </TouchableOpacity>
           </View>
 
-          {/* Step 2: Paste JSON */}
           <View style={styles.stepContainer}>
             <View style={styles.stepHeader}>
               <View style={styles.stepBadge}>
@@ -140,8 +138,12 @@ export function JsonPasteModal({ visible, onClose, onImport }: JsonPasteModalPro
           </View>
         </ScrollView>
 
-        {/* Import Button */}
-        <View style={[styles.footer, { paddingBottom: Math.max(insets.bottom, Spacing.xl) + Spacing.base }]}>
+        <View
+          style={[
+            styles.footer,
+            { paddingBottom: Math.max(insets.bottom, Spacing.xl) + Spacing.base },
+          ]}
+        >
           <TouchableOpacity
             style={[styles.importButton, !jsonText.trim() && styles.importButtonDisabled]}
             onPress={handleImport}

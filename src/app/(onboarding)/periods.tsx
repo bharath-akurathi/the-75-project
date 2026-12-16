@@ -14,11 +14,11 @@ import {
   Alert,
 } from 'react-native';
 import { useRouter } from 'expo-router';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useSQLiteContext } from 'expo-sqlite';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import * as Haptics from 'expo-haptics';
-import { bulkInsertPeriodTimings } from '@/database/queries';
+import { bulkInsertPeriodTimings } from '@/lib/database/queries';
 import { validatePeriodTimings } from '@/utils/dateHelpers';
 import { Colors } from '@/theme/colors';
 import { Typography } from '@/theme/typography';
@@ -39,8 +39,8 @@ const DEFAULT_TIMINGS: PeriodEntry[] = [
 
 export default function PeriodsScreen() {
   const router = useRouter();
-  const insets = useSafeAreaInsets();
   const db = useSQLiteContext();
+  const insets = useSafeAreaInsets();
   const [periods, setPeriods] = useState<PeriodEntry[]>(DEFAULT_TIMINGS);
 
   const handleAddPeriod = () => {
@@ -81,7 +81,7 @@ export default function PeriodsScreen() {
   };
 
   return (
-    <View style={[styles.container, { paddingTop: Math.max(insets.top, 20) + Spacing['2xl'] }]}>
+    <View style={[styles.container, { paddingTop: Math.max(insets.top, 40) + Spacing.lg }]}>
       <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
         <Text style={styles.stepLabel}>STEP 3 OF 4</Text>
         <Text style={styles.title}>Period Timings</Text>
@@ -133,7 +133,7 @@ export default function PeriodsScreen() {
         </TouchableOpacity>
       </ScrollView>
 
-      <View style={[styles.footer, { paddingBottom: Math.max(insets.bottom, Spacing.xl) + Spacing.lg }]}>
+      <View style={[styles.footer, { paddingBottom: Math.max(insets.bottom, Spacing['2xl']) + Spacing.base }]}>
         <TouchableOpacity style={styles.backButton} onPress={() => router.back()}>
           <Ionicons name="arrow-back" size={20} color={Colors.dark.textSecondary} />
           <Text style={styles.backText}>Back</Text>
@@ -152,6 +152,7 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: Colors.dark.bg,
+    paddingTop: 70,
   },
   scroll: {
     flex: 1,

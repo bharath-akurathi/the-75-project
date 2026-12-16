@@ -5,7 +5,6 @@
 import React from 'react';
 import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
 import { useRouter } from 'expo-router';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { Logo } from '@/components/Logo';
 import { Colors } from '@/theme/colors';
@@ -14,10 +13,9 @@ import { Spacing, BorderRadius } from '@/theme/spacing';
 
 export default function WelcomeScreen() {
   const router = useRouter();
-  const insets = useSafeAreaInsets();
 
   return (
-    <View style={[styles.container, { paddingTop: Math.max(insets.top, 20) + Spacing['3xl'] }]}>
+    <View style={styles.container}>
       <View style={styles.content}>
         {/* Logo */}
         <View style={styles.logoContainer}>
@@ -49,7 +47,7 @@ export default function WelcomeScreen() {
       </View>
 
       {/* CTA */}
-      <View style={[styles.footer, { paddingBottom: Math.max(insets.bottom, Spacing.xl) + Spacing.lg }]}>
+      <View style={styles.footer}>
         <TouchableOpacity
           style={styles.ctaButton}
           onPress={() => router.push('/(onboarding)/mode')}
@@ -72,6 +70,7 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: Colors.dark.bg,
     justifyContent: 'space-between',
+    paddingTop: 80,
   },
   content: {
     paddingHorizontal: Spacing['2xl'],

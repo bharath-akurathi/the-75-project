@@ -1,5 +1,5 @@
 /**
- * The 75 Project — Subject Edit & Dated Adjustment Modal
+ * The 75 Project — Subject Edit & Dated Adjustment Modal (v3)
  * Allows renaming a subject, adding/removing held or attended classes with an explicit date,
  * and reviewing or undoing previous dated manual adjustments.
  */
@@ -19,13 +19,13 @@ import {
 import DateTimePicker from '@react-native-community/datetimepicker';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { MANUAL_ADJUSTMENT_META } from '@/database/calculations';
+import { MANUAL_ADJUSTMENT_META } from '@/lib/database/calculations';
 import type {
   AddManualAdjustmentInput,
   ManualAdjustment,
   ManualAdjustmentActionType,
   Subject,
-} from '@/database/queries';
+} from '@/lib/database/queries';
 import { Colors } from '@/theme/colors';
 import { BorderRadius, Spacing } from '@/theme/spacing';
 import { Typography } from '@/theme/typography';
@@ -162,15 +162,11 @@ interface SubjectEditModalProps {
   semesterEnd?: string;
   initialAction?: ManualAdjustmentPreset | null;
   onClose: () => void;
-  onRename: (subjectId: number, newName: string) => Promise<void>;
+  onRename: (subjectId: string, newName: string) => Promise<void>;
   onApplyAdjustment: (input: AddManualAdjustmentInput) => Promise<void>;
-  onDeleteAdjustment: (adjustmentId: number) => Promise<void>;
+  onDeleteAdjustment: (adjustmentId: string) => Promise<void>;
 }
 
-/**
- * Modal for renaming a subject, applying date-stamped held/attended class adjustments,
- * and viewing or removing recorded manual adjustments.
- */
 export function SubjectEditModal({
   visible,
   subject,
@@ -203,7 +199,6 @@ export function SubjectEditModal({
     setShowDatePicker(false);
     setNote('');
 
-    // Auto-select a valid default outcome when removing a held class
     if (initialAction === 'remove_held' && displayAttended === 0 && displayHeld > 0) {
       setHeldOutcome('absent');
     } else {
@@ -273,7 +268,6 @@ export function SubjectEditModal({
         style={styles.container}
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
       >
-        {/* Header */}
         <View
           style={[
             styles.header,
@@ -302,7 +296,6 @@ export function SubjectEditModal({
           keyboardShouldPersistTaps="handled"
           showsVerticalScrollIndicator={false}
         >
-          {/* Rename Subject */}
           <Text style={styles.sectionLabel}>SUBJECT NAME</Text>
           <View style={styles.renameRow}>
             <TextInput
@@ -323,7 +316,6 @@ export function SubjectEditModal({
             </TouchableOpacity>
           </View>
 
-          {/* Select Adjustment Action */}
           <Text style={[styles.sectionLabel, { marginTop: Spacing.xl }]}>
             ADJUST HELD / ATTENDED CLASSES
           </Text>
@@ -350,7 +342,6 @@ export function SubjectEditModal({
             })}
           </View>
 
-          {/* Date & Outcome Panel */}
           {selectedPreset && spec && (
             <View style={styles.adjustmentCard}>
               <Text style={styles.questionTitle}>On which date was this done?</Text>
@@ -431,7 +422,6 @@ export function SubjectEditModal({
                 </View>
               )}
 
-              {/* Attended vs Absent choice when adding or removing a Held class */}
               {(selectedPreset === 'add_held' || selectedPreset === 'remove_held') && (
                 <View style={styles.outcomeSection}>
                   <Text style={styles.outcomePrompt}>
@@ -458,7 +448,7 @@ export function SubjectEditModal({
                               : 'Was Absent (-1 Held, +0 Attended)',
                           disabled: selectedPreset === 'remove_held' && missedCount <= 0,
                         },
-                      ] as const
+                      ] as Array<{ key: HeldOutcomeChoice; label: string; disabled: boolean }>
                     ).map((choice) => {
                       const active = heldOutcome === choice.key;
                       return (
@@ -487,7 +477,6 @@ export function SubjectEditModal({
                 </View>
               )}
 
-              {/* Optional Note */}
               <TextInput
                 style={[styles.textInput, styles.noteInput]}
                 value={note}
@@ -496,7 +485,6 @@ export function SubjectEditModal({
                 placeholderTextColor={Colors.dark.textMuted}
               />
 
-              {/* Preview & Validation */}
               <View style={styles.previewBox}>
                 {spec.valid ? (
                   <Text style={styles.previewText}>
@@ -524,7 +512,6 @@ export function SubjectEditModal({
             </View>
           )}
 
-          {/* Recorded Dated Adjustments */}
           {adjustments.length > 0 && (
             <View style={styles.historySection}>
               <Text style={[styles.sectionLabel, { marginTop: Spacing.xl }]}>

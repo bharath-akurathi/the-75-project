@@ -5,14 +5,10 @@
 import React from 'react';
 import { Tabs } from 'expo-router';
 import Ionicons from '@expo/vector-icons/Ionicons';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Colors } from '@/theme/colors';
 import { Typography } from '@/theme/typography';
 
 export default function TabLayout() {
-  const insets = useSafeAreaInsets();
-  const bottomInset = Math.max(insets.bottom, 12);
-
   return (
     <Tabs
       screenOptions={{
@@ -23,8 +19,8 @@ export default function TabLayout() {
           backgroundColor: Colors.dark.bgElevated,
           borderTopColor: Colors.dark.border,
           borderTopWidth: 1,
-          height: 58 + bottomInset,
-          paddingBottom: bottomInset,
+          height: 85,
+          paddingBottom: 28,
           paddingTop: 8,
         },
         tabBarLabelStyle: {

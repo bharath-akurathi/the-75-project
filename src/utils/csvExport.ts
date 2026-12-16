@@ -1,5 +1,5 @@
 /**
- * The 75 Project — Pure CSV Export Builders
+ * The 75 Project — Pure CSV Export Builders (v3)
  * Formats subject attendance summaries, complete per-subject class logs, and full database snapshots into RFC 4180 CSV.
  */
 
@@ -10,7 +10,7 @@ import {
   formatAttendanceCsvPercentage,
   type SubjectClassEntry,
   type SubjectResult,
-} from '@/database/calculations';
+} from '@/lib/database/calculations';
 import type {
   DailyException,
   ExamPeriod,
@@ -19,11 +19,11 @@ import type {
   Subject,
   TimetableSlotWithSubject,
   UserPreferences,
-} from '@/database/queries';
+} from '@/lib/database/queries';
 import { getDayOfWeek, parseDate } from '@/utils/dateHelpers';
 
 export interface AttendanceLogCsvRow extends SubjectClassEntry {
-  subjectId: number;
+  subjectId: string;
   subjectName: string;
   subjectType?: Subject['type'];
 }
@@ -42,7 +42,7 @@ export interface FullAppDataSnapshot {
 }
 
 interface ResolvedSubjectCsvRow {
-  id: number;
+  id: string;
   name: string;
   type: Subject['type'];
   held: number;
@@ -55,9 +55,6 @@ interface ResolvedSubjectCsvRow {
   manualAttendedOffset: number;
 }
 
-/**
- * Escapes a single CSV cell according to RFC 4180.
- */
 export function escapeCsvField(value: string | number | boolean | null | undefined): string {
   if (value === null || value === undefined) return '';
   const str = String(value);
@@ -67,9 +64,6 @@ export function escapeCsvField(value: string | number | boolean | null | undefin
   return str;
 }
 
-/**
- * Formats an array of cell values into a single CSV line.
- */
 export function toCsvRow(fields: Array<string | number | boolean | null | undefined>): string {
   return fields.map(escapeCsvField).join(',');
 }
@@ -119,7 +113,7 @@ function buildOverallSummaryRow(rows: ResolvedSubjectCsvRow[]): ResolvedSubjectC
   const missed = held - attended;
 
   return {
-    id: 0,
+    id: 'ALL',
     name: 'OVERALL (Aggregate)',
     type: 'theory',
     held,
@@ -175,7 +169,7 @@ function appendSubjectsSummarySection(
     );
   }
 
-  if (includeOverallRow) {
+  if (includeOverallRow && rows.length > 0) {
     const overall = buildOverallSummaryRow(rows);
     lines.push(
       toCsvRow([
@@ -198,7 +192,7 @@ function appendSubjectsSummarySection(
 function appendAttendanceLogSection(
   lines: string[],
   attendanceLog: AttendanceLogCsvRow[],
-  subjectTypesById?: Map<number, Subject['type']>
+  subjectTypesById?: Map<string, Subject['type']>
 ): void {
   lines.push(
     toCsvRow(['## CLASS ATTENDANCE LOG']),
@@ -208,20 +202,24 @@ function appendAttendanceLogSection(
       'Type',
       'Date',
       'Day of Week',
-      'Period Number',
+      'Period',
       'Start Time',
       'End Time',
       'Status',
+      'Entry Source',
+      'Note',
     ])
   );
 
   for (const entry of attendanceLog) {
     const isManual = entry.source === 'manual';
+    const isExtra = entry.source === 'extra';
     const periodLabel = isManual
-      ? 'Manual'
+      ? entry.actionLabel || 'Dated Edit'
       : entry.endPeriodNum && entry.endPeriodNum > entry.periodNum
-        ? `${entry.periodNum}-${entry.endPeriodNum}`
-        : entry.periodNum;
+        ? `P${entry.periodNum}-P${entry.endPeriodNum}`
+        : `P${entry.periodNum}`;
+
     lines.push(
       toCsvRow([
         entry.subjectId,
@@ -232,7 +230,9 @@ function appendAttendanceLogSection(
         periodLabel,
         entry.startTime ?? '',
         entry.endTime ?? '',
-        isManual ? (entry.actionLabel ?? entry.status) : entry.status,
+        entry.status,
+        isManual ? 'manual_edit' : isExtra ? 'extra_class' : 'scheduled',
+        entry.note ?? '',
       ])
     );
   }
@@ -244,11 +244,6 @@ function appendManualAdjustmentsSection(
   subjects: Subject[]
 ): void {
   const subjectById = new Map(subjects.map((s) => [s.id, s]));
-  const sorted = [...manualAdjustments].sort((a, b) => {
-    if (a.date !== b.date) return b.date.localeCompare(a.date);
-    return b.id - a.id;
-  });
-
   lines.push(
     toCsvRow(['## MANUAL ADJUSTMENTS']),
     toCsvRow([
@@ -265,7 +260,7 @@ function appendManualAdjustmentsSection(
     ])
   );
 
-  for (const adj of sorted) {
+  for (const adj of manualAdjustments) {
     const subject = subjectById.get(adj.subject_id);
     const parsedDate = parseDate(adj.date);
     const dayOfWeek = !isNaN(parsedDate.getTime()) ? getDayOfWeek(parsedDate) : '';
@@ -288,9 +283,6 @@ function appendManualAdjustmentsSection(
   }
 }
 
-/**
- * Builds a CSV export with current attendance metrics for all subjects plus their complete class history.
- */
 export function buildSubjectsSummaryCsv(
   subjects: Subject[],
   stats: SubjectResult[],
@@ -312,9 +304,6 @@ export function buildSubjectsSummaryCsv(
   return lines.join('\r\n');
 }
 
-/**
- * Builds a CSV export for a single subject's summary metrics and its complete class attendance log.
- */
 export function buildSingleSubjectCsv(
   subject: Subject,
   stat: SubjectResult | undefined,
@@ -341,9 +330,6 @@ export function buildSingleSubjectCsv(
   return lines.join('\r\n');
 }
 
-/**
- * Builds a complete CSV export covering preferences, subjects, timings, timetable, exams, exceptions, and class log.
- */
 export function buildEntireDataCsv(snapshot: FullAppDataSnapshot): string {
   const subjectNameById = new Map(snapshot.subjects.map((s) => [s.id, s.name]));
   const subjectTypesById = new Map(snapshot.subjects.map((s) => [s.id, s.type]));

@@ -2,14 +2,14 @@ import { validateTimetableJson, extractUniqueSubjects } from './jsonValidator';
 
 describe('jsonValidator', () => {
   describe('validateTimetableJson', () => {
-    it('parses valid timetable JSON, normalizes day names, trims subjects, and filters free periods', () => {
+    it('parses valid timetable JSON, normalizes day names, trims subjects, supports spans, and filters free periods', () => {
       const input = JSON.stringify({
         slots: [
           { day: 'mONDAY', period_number: 1, subject_raw: '  DBMS  ', is_lab: false },
           { day: 'Monday', period_number: 2, subject_raw: '---', is_lab: false },
           { day: 'tuesday', period_number: 3, subject_raw: 'Free Period', is_lab: false },
-          { day: 'wednesday', period_number: 4, subject_raw: 'OS LAB', is_lab: false },
-          { day: 'thursday', period_number: 5, subject_raw: 'Networks', is_lab: true },
+          { day: 'wednesday', period_number: 4, end_period_number: 5, subject_raw: 'OS LAB', is_lab: false },
+          { day: 'thursday', period_number: 2, period_span: 2, subject_raw: 'Networks', is_lab: true },
         ],
       });
 
@@ -17,12 +17,12 @@ describe('jsonValidator', () => {
       expect(result.valid).toBe(true);
       expect(result.data?.slots).toEqual([
         { day: 'Monday', period_number: 1, subject_raw: 'DBMS', is_lab: false },
-        { day: 'Wednesday', period_number: 4, subject_raw: 'OS LAB', is_lab: true },
-        { day: 'Thursday', period_number: 5, subject_raw: 'Networks', is_lab: true },
+        { day: 'Wednesday', period_number: 4, end_period_number: 5, subject_raw: 'OS LAB', is_lab: true },
+        { day: 'Thursday', period_number: 2, end_period_number: 3, subject_raw: 'Networks', is_lab: true },
       ]);
     });
 
-    it('rejects malformed JSON and invalid schemas cleanly', () => {
+    it('rejects malformed JSON, null/array slots, and invalid period entries cleanly', () => {
       expect(validateTimetableJson('{bad json').valid).toBe(false);
       expect(validateTimetableJson('null').valid).toBe(false);
       expect(validateTimetableJson('{}').error).toContain('"slots"');
@@ -51,6 +51,13 @@ describe('jsonValidator', () => {
           })
         ).error
       ).toContain('end_period_number');
+      expect(
+        validateTimetableJson(
+          JSON.stringify({
+            slots: [{ day: 'Monday', period_number: 1, period_span: 0, subject_raw: 'DBMS' }],
+          })
+        ).error
+      ).toContain('period_span');
       expect(
         validateTimetableJson(
           JSON.stringify({ slots: [{ day: 'Monday', period_number: 1, subject_raw: 123 }] })

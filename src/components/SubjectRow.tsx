@@ -1,15 +1,15 @@
 /**
  * The 75 Project — Subject Row Component
- * Used in Insights for per-subject attendance display
+ * Displays a subject's attendance bar, 2-decimal percentage, and safe-skip/recovery count
  */
 
 import React from 'react';
-import { View, Text, StyleSheet, TouchableOpacity } from 'react-native';
+import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import {
   formatAttendancePercentage,
   isAttendanceEligible,
-} from '@/database/calculations';
+} from '@/lib/database/calculations';
 import { Colors } from '@/theme/colors';
 import { Typography } from '@/theme/typography';
 import { Spacing, BorderRadius } from '@/theme/spacing';
@@ -24,9 +24,6 @@ interface SubjectRowProps {
   onPress?: () => void;
 }
 
-/**
- * Displays a subject's attendance bar, percentage, and safe-skip / recovery count.
- */
 export function SubjectRow({
   subjectName,
   percentage,
@@ -55,7 +52,9 @@ export function SubjectRow({
   const content = (
     <>
       <View style={styles.header}>
-        <Text style={styles.subjectName} numberOfLines={1}>{subjectName}</Text>
+        <Text style={styles.subjectName} numberOfLines={1}>
+          {subjectName}
+        </Text>
         <View style={styles.percentageContainer}>
           <Text style={[isZeroHeld ? styles.zeroPercentage : styles.percentage, { color }]}>
             {percentageLabel}
@@ -66,16 +65,15 @@ export function SubjectRow({
         </View>
       </View>
 
-      {/* Progress bar */}
       <View style={styles.barContainer}>
         <View style={[styles.barFill, { width: `${barWidth}%`, backgroundColor: color }]} />
-        {/* 75% marker */}
         <View style={styles.thresholdLine} />
       </View>
 
-      {/* Stats row */}
       <View style={styles.statsRow}>
-        <Text style={styles.statsText}>{attended}/{held} attended</Text>
+        <Text style={styles.statsText}>
+          {attended}/{held} attended
+        </Text>
         <View style={styles.bunkInfo}>
           {isZeroHeld ? (
             <Text style={[styles.bunkText, { color: Colors.dark.textMuted }]}>

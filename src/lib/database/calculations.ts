@@ -1,7 +1,8 @@
 /**
- * The 75 Project — Unified Attendance Calculation Engine
- * Single calculation path for eligible scheduled occurrences, exceptions, exam exclusions,
- * dated manual adjustments, legacy offsets, attendance logs, and 75% eligibility/rounding.
+ * The 75 Project — Unified Attendance Calculation Engine (v3)
+ * Single calculation path for eligible scheduled occurrences, extra class overrides,
+ * exam/holiday exclusions, dated manual adjustments, legacy offsets, logs, heatmaps,
+ * and integer-exact 75% eligibility/rounding.
  */
 
 import type { SQLiteDatabase } from 'expo-sqlite';
@@ -10,14 +11,17 @@ import {
   getAllSubjects,
   getExamPeriods,
   getExceptionsBetween,
+  getExtraOverridesBetween,
   getManualAdjustments,
   getPreferences,
+  getSlotsForDay,
+  getExceptionsForDate,
   type DailyException,
   type ExamPeriod,
+  type ExtraClassRecord,
   type ManualAdjustment,
   type ManualAdjustmentActionType,
   type Subject,
-  type TimetableSlotWithSubject,
 } from './queries';
 import {
   formatDate,
@@ -88,7 +92,7 @@ export interface AggregateResult {
 }
 
 export interface SubjectResult {
-  subjectId: number;
+  subjectId: string;
   subjectName: string;
   held: number;
   attended: number;
@@ -159,9 +163,9 @@ export interface SubjectClassEntry {
   startTime?: string;
   endTime?: string;
   status: ClassAttendanceStatus;
-  source?: 'scheduled' | 'manual';
-  countsAsClassSession?: boolean;
-  adjustmentId?: number;
+  source: 'scheduled' | 'manual' | 'extra';
+  countsAsClassSession: boolean;
+  adjustmentId?: string;
   heldDelta?: number;
   attendedDelta?: number;
   actionType?: ManualAdjustmentActionType;
@@ -170,7 +174,8 @@ export interface SubjectClassEntry {
 }
 
 export interface ScheduleSlotInput {
-  subject_id: number;
+  id?: string;
+  subject_id: string;
   day_of_week: string;
   period_num: number;
   end_period_num?: number | null;
@@ -189,7 +194,13 @@ export interface ComputeAttendanceInput {
   slots: ScheduleSlotInput[];
   exceptions: DailyException[];
   examPeriods: ExamPeriod[];
-  manualAdjustments: ManualAdjustment[];
+  manualAdjustments?: ManualAdjustment[];
+  extraClasses?: ExtraClassRecord[];
+}
+
+export interface DailyAttendanceSummary {
+  held: number;
+  attended: number;
 }
 
 export interface AttendanceReport {
@@ -198,23 +209,24 @@ export interface AttendanceReport {
   windowValid: boolean;
   aggregate: AggregateResult;
   subjectResults: SubjectResult[];
-  historyBySubject: Record<number, SubjectClassEntry[]>;
+  historyBySubject: Record<string, SubjectClassEntry[]>;
+  dailyTotals: Record<string, DailyAttendanceSummary>;
 }
 
-/**
- * Single pure calculation path producing per-subject stats, aggregate totals (sum of subjects),
- * and chronological attendance history from eligible scheduled dates, exam exclusions,
- * matching exceptions, eligible dated adjustments, and legacy undated offsets.
- */
+// ============================================================
+// Pure Unified Report Computation (A1–A5, B2–B3, Historical Bug 1–2)
+// ============================================================
+
 export function computeAttendanceReport({
   semesterStart,
-  semesterEnd = '',
+  semesterEnd,
   todayStr = formatDate(new Date()),
   subjects,
   slots,
   exceptions,
   examPeriods,
-  manualAdjustments,
+  manualAdjustments = [],
+  extraClasses = [],
 }: ComputeAttendanceInput): AttendanceReport {
   const startStr = semesterStart?.trim() || '';
   const effectiveEnd = getEffectiveEndDateStr(semesterEnd, todayStr);
@@ -230,7 +242,7 @@ export function computeAttendanceReport({
 
   const subjectById = new Map(subjects.map((s) => [s.id, s]));
   const accumulators = new Map<
-    number,
+    string,
     {
       rawHeld: number;
       rawAttended: number;
@@ -241,14 +253,15 @@ export function computeAttendanceReport({
 
   for (const subject of subjects) {
     accumulators.set(subject.id, {
-      rawHeld: subject.manual_held_offset,
-      rawAttended: subject.manual_attended_offset,
+      rawHeld: subject.manual_held_offset ?? 0,
+      rawAttended: subject.manual_attended_offset ?? 0,
       datedHeldDelta: 0,
       datedAttendedDelta: 0,
     });
   }
 
-  const historyBySubject: Record<number, SubjectClassEntry[]> = {};
+  const historyBySubject: Record<string, SubjectClassEntry[]> = {};
+  const dailyTotals: Record<string, DailyAttendanceSummary> = {};
 
   if (windowValid && startDate) {
     startDate.setHours(0, 0, 0, 0);
@@ -260,6 +273,14 @@ export function computeAttendanceReport({
       slotsByDay[slot.day_of_week].push(slot);
     }
 
+    const extrasByDate = new Map<string, ExtraClassRecord[]>();
+    for (const extra of extraClasses) {
+      if (!subjectById.has(extra.subject_id)) continue;
+      const list = extrasByDate.get(extra.date) ?? [];
+      list.push(extra);
+      extrasByDate.set(extra.date, list);
+    }
+
     const exceptionMap = new Map<string, DailyException['status']>();
     for (const ex of exceptions) {
       exceptionMap.set(`${ex.date}|${ex.period_num}|${ex.subject_id}`, ex.status);
@@ -269,29 +290,38 @@ export function computeAttendanceReport({
     while (current >= startDate) {
       const dateStr = formatDate(current);
       const dayOfWeek = getDayOfWeek(current);
-      const isExamDay = examPeriods.some(
+      const isCalendarBlocked = examPeriods.some(
         (ep) => dateStr >= ep.start_date && dateStr <= ep.end_date
       );
 
-      if (dayOfWeek !== 'Sunday' && !isExamDay) {
+      let dayHeld = 0;
+      let dayAttended = 0;
+
+      if (dayOfWeek !== 'Sunday' && !isCalendarBlocked) {
         const daySlots = (slotsByDay[dayOfWeek] ?? []).filter((slot) =>
           subjectById.has(slot.subject_id)
         );
         const eligibleSlots = selectEligibleSlotsForDay(daySlots, dateStr);
 
         for (const slot of eligibleSlots) {
-
           const exStatus = exceptionMap.get(`${dateStr}|${slot.period_num}|${slot.subject_id}`);
-          const status: ClassAttendanceStatus = exStatus ?? 'attended';
+          const status: ClassAttendanceStatus =
+            exStatus === 'absent'
+              ? 'absent'
+              : exStatus === 'cancelled'
+                ? 'cancelled'
+                : 'attended';
           const acc = accumulators.get(slot.subject_id)!;
 
           if (status === 'attended') {
             acc.rawHeld += 1;
             acc.rawAttended += 1;
+            dayHeld += 1;
+            dayAttended += 1;
           } else if (status === 'absent') {
             acc.rawHeld += 1;
+            dayHeld += 1;
           }
-          // 'cancelled' contributes 0 to both held and attended
 
           if (!historyBySubject[slot.subject_id]) {
             historyBySubject[slot.subject_id] = [];
@@ -310,6 +340,44 @@ export function computeAttendanceReport({
         }
       }
 
+      // Include one-off Extra Class overrides on this date inside the semester window
+      const dayExtras = extrasByDate.get(dateStr) ?? [];
+      for (const extra of dayExtras) {
+        const exStatus = exceptionMap.get(`${dateStr}|${extra.period_num}|${extra.subject_id}`);
+        const status: ClassAttendanceStatus =
+          exStatus === 'absent'
+            ? 'absent'
+            : exStatus === 'cancelled'
+              ? 'cancelled'
+              : 'attended';
+        const acc = accumulators.get(extra.subject_id)!;
+
+        if (status === 'attended') {
+          acc.rawHeld += 1;
+          acc.rawAttended += 1;
+          dayHeld += 1;
+          dayAttended += 1;
+        } else if (status === 'absent') {
+          acc.rawHeld += 1;
+          dayHeld += 1;
+        }
+
+        if (!historyBySubject[extra.subject_id]) {
+          historyBySubject[extra.subject_id] = [];
+        }
+        historyBySubject[extra.subject_id].push({
+          date: dateStr,
+          dayOfWeek,
+          periodNum: extra.period_num,
+          endPeriodNum: null,
+          status,
+          source: 'extra',
+          countsAsClassSession: true,
+          actionLabel: 'Extra Class',
+        });
+      }
+
+      dailyTotals[dateStr] = { held: dayHeld, attended: dayAttended };
       current.setDate(current.getDate() - 1);
     }
 
@@ -322,6 +390,7 @@ export function computeAttendanceReport({
       if (!acc) continue;
 
       const meta = MANUAL_ADJUSTMENT_META[adj.action_type];
+      if (!meta) continue;
       acc.rawHeld += adj.held_delta;
       acc.rawAttended += adj.attended_delta;
       acc.datedHeldDelta += adj.held_delta;
@@ -353,7 +422,6 @@ export function computeAttendanceReport({
       const aManual = a.source === 'manual';
       const bManual = b.source === 'manual';
       if (aManual !== bManual) return aManual ? 1 : -1;
-      if (aManual && bManual) return (b.adjustmentId ?? 0) - (a.adjustmentId ?? 0);
       return a.periodNum - b.periodNum;
     });
   }
@@ -383,7 +451,6 @@ export function computeAttendanceReport({
     });
   }
 
-  // Lowest attendance / non-eligible first, keeping 0-held subjects cleanly sorted at the end
   subjectResults.sort((a, b) => {
     if (a.held === 0 && b.held > 0) return 1;
     if (b.held === 0 && a.held > 0) return -1;
@@ -411,6 +478,7 @@ export function computeAttendanceReport({
     aggregate,
     subjectResults,
     historyBySubject,
+    dailyTotals,
   };
 }
 
@@ -423,14 +491,16 @@ export async function loadAttendanceReport(
   semesterStartOverride?: string
 ): Promise<AttendanceReport> {
   const today = formatDate(new Date());
-  const [prefs, subjects, slots, examPeriods, manualAdjustments, exceptions] = await Promise.all([
-    getPreferences(db),
-    getAllSubjects(db),
-    getAllSlots(db),
-    getExamPeriods(db),
-    getManualAdjustments(db),
-    getExceptionsBetween(db, '0000-01-01', '9999-12-31'),
-  ]);
+  const [prefs, subjects, slots, examPeriods, manualAdjustments, exceptions, extraClasses] =
+    await Promise.all([
+      getPreferences(db),
+      getAllSubjects(db),
+      getAllSlots(db),
+      getExamPeriods(db),
+      getManualAdjustments(db),
+      getExceptionsBetween(db, '0000-01-01', '9999-12-31'),
+      getExtraOverridesBetween(db, '0000-01-01', '9999-12-31'),
+    ]);
 
   const semesterStart =
     semesterStartOverride !== undefined ? semesterStartOverride : prefs.semester_start;
@@ -444,6 +514,7 @@ export async function loadAttendanceReport(
     exceptions,
     examPeriods,
     manualAdjustments,
+    extraClasses,
   });
 }
 
@@ -466,14 +537,11 @@ export async function calculatePerSubject(
 export async function getSubjectAttendanceHistory(
   db: SQLiteDatabase,
   semesterStartOverride?: string
-): Promise<Record<number, SubjectClassEntry[]>> {
+): Promise<Record<string, SubjectClassEntry[]>> {
   const report = await loadAttendanceReport(db, semesterStartOverride);
   return report.historyBySubject;
 }
 
-/**
- * Builds day-by-day class attendance entries per subject for direct unit callers.
- */
 export function buildSubjectAttendanceHistory(
   semesterStart: string,
   slots: ScheduleSlotInput[],
@@ -482,8 +550,8 @@ export function buildSubjectAttendanceHistory(
   todayStr: string = formatDate(new Date()),
   manualAdjustments: ManualAdjustment[] = [],
   semesterEnd: string = ''
-): Record<number, SubjectClassEntry[]> {
-  const subjectIds = new Set<number>();
+): Record<string, SubjectClassEntry[]> {
+  const subjectIds = new Set<string>();
   for (const s of slots) subjectIds.add(s.subject_id);
   for (const a of manualAdjustments) subjectIds.add(a.subject_id);
 
@@ -510,7 +578,7 @@ export function buildSubjectAttendanceHistory(
 }
 
 // ============================================================
-// Today's stats (quick summary for dashboard)
+// Today's Stats & 5-Week Calendar Heatmap (Single-Pass Derived)
 // ============================================================
 
 export interface TodayStats {
@@ -525,20 +593,23 @@ export async function getTodayStats(
   dayOfWeek: string,
   todayDate: string
 ): Promise<TodayStats> {
-  const [rawSlots, exceptions] = await Promise.all([
-    db.getAllAsync<TimetableSlotWithSubject>(
-      `SELECT ts.*, '' as subject_name, 'theory' as subject_type
-       FROM TimetableSlots ts
-       WHERE ts.day_of_week = ?
-         AND (ts.effective_from IS NULL OR ts.effective_from <= ?)
-         AND (ts.effective_to IS NULL OR ts.effective_to >= ?)
-       ORDER BY ts.period_num, ts.id;`,
-      [dayOfWeek, todayDate, todayDate]
-    ),
-    db.getAllAsync<DailyException>('SELECT * FROM DailyExceptions WHERE date = ?;', [todayDate]),
+  const [prefs, examPeriods, slots, exceptions] = await Promise.all([
+    getPreferences(db),
+    getExamPeriods(db),
+    getSlotsForDay(db, dayOfWeek, todayDate),
+    getExceptionsForDate(db, todayDate),
   ]);
 
-  const slots = selectEligibleSlotsForDay(rawSlots, todayDate);
+  const effectiveEnd = getEffectiveEndDateStr(prefs.semester_end, formatDate(new Date()));
+  const outsideWindow =
+    !prefs.semester_start || todayDate < prefs.semester_start || todayDate > effectiveEnd;
+  const blocked = examPeriods.some(
+    (ep) => todayDate >= ep.start_date && todayDate <= ep.end_date
+  );
+
+  if (outsideWindow || dayOfWeek === 'Sunday' || blocked) {
+    return { totalClasses: 0, attended: 0, absent: 0, cancelled: 0 };
+  }
 
   const exceptionMap = new Map<string, DailyException['status']>();
   for (const ex of exceptions) {
@@ -556,4 +627,42 @@ export async function getTodayStats(
   }
 
   return { totalClasses: slots.length, attended, absent, cancelled };
+}
+
+export interface HeatmapDay {
+  date: string;
+  intensity: number; // 0: no classes / blocked, 1: 0-25%, 2: 25-50%, 3: 50-75%, 4: >=75%
+}
+
+export async function getHeatmapData(
+  db: SQLiteDatabase,
+  semesterStart: string,
+  daysCount: number = 35
+): Promise<HeatmapDay[]> {
+  const report = await loadAttendanceReport(db, semesterStart);
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+
+  const results: HeatmapDay[] = [];
+  for (let i = daysCount - 1; i >= 0; i--) {
+    const d = new Date(today);
+    d.setDate(d.getDate() - i);
+    const dateStr = formatDate(d);
+    const summary = report.dailyTotals[dateStr];
+
+    if (!summary || summary.held === 0) {
+      results.push({ date: dateStr, intensity: 0 });
+      continue;
+    }
+
+    const ratio = (summary.attended / summary.held) * 100;
+    let intensity = 1;
+    if (isAttendanceEligible(summary.attended, summary.held)) intensity = 4;
+    else if (ratio >= 50) intensity = 3;
+    else if (ratio >= 25) intensity = 2;
+
+    results.push({ date: dateStr, intensity });
+  }
+
+  return results;
 }

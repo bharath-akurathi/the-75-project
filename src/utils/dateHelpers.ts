@@ -23,7 +23,7 @@ export function formatDate(date: Date): string {
 }
 
 /**
- * Parse a YYYY-MM-DD string back to a Date
+ * Parse a YYYY-MM-DD string back to a Date in local midnight
  */
 export function parseDate(dateStr: string): Date {
   const [year, month, day] = dateStr.split('-').map(Number);
@@ -84,7 +84,7 @@ export function getWeekdaysBetween(
     const isExcluded = normalizedExcludes.some(
       r => current >= r.start && current <= r.end
     );
-    
+
     if (!isExcluded) {
       const dayName = getDayOfWeek(current);
       if (dayName !== 'Sunday') {

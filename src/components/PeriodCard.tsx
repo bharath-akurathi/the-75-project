@@ -1,10 +1,16 @@
 /**
  * The 75 Project — Period Card Component
- * Shows subject info (including LAB badge) with 3 one-tap status buttons
+ * Shows subject info (including LAB/EXTRA badges & period spans) with 3 status buttons + cancel action
  */
 
 import React from 'react';
-import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
+import {
+  View,
+  Text,
+  TouchableOpacity,
+  StyleSheet,
+  Alert,
+} from 'react-native';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import * as Haptics from 'expo-haptics';
 import { Colors } from '@/theme/colors';
@@ -23,7 +29,9 @@ interface PeriodCardProps {
   endTime?: string;
   status: PeriodStatus;
   disabled?: boolean;
+  isExtra?: boolean;
   onStatusChange: (status: PeriodStatus) => void;
+  onDelete?: () => void;
 }
 
 const STATUS_BUTTONS: Array<{
@@ -56,9 +64,6 @@ const STATUS_BUTTONS: Array<{
   },
 ];
 
-/**
- * Displays a scheduled class period with one-tap Present, Absent, and Cancelled controls.
- */
 export function PeriodCard({
   periodNum,
   endPeriodNum,
@@ -68,7 +73,9 @@ export function PeriodCard({
   endTime,
   status,
   disabled = false,
+  isExtra = false,
   onStatusChange,
+  onDelete,
 }: PeriodCardProps) {
   const statusColors = {
     present: Colors.present,
@@ -80,12 +87,6 @@ export function PeriodCard({
   const isLab = subjectType === 'lab';
   const hasSpannedPeriods = Boolean(endPeriodNum && endPeriodNum > periodNum);
 
-  const handleStatusPress = (newStatus: PeriodStatus) => {
-    if (disabled) return;
-    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    onStatusChange(newStatus);
-  };
-
   const periodBadgeLabel = hasSpannedPeriods ? `P${periodNum}-${endPeriodNum}` : `P${periodNum}`;
   const periodRangeLabel = hasSpannedPeriods
     ? `Periods ${periodNum}-${endPeriodNum}`
@@ -96,12 +97,41 @@ export function PeriodCard({
       ? `${formatTime(startTime)} - ${formatTime(endTime)}`
       : periodRangeLabel;
 
+  const handleStatusPress = (newStatus: PeriodStatus) => {
+    if (disabled) return;
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    onStatusChange(newStatus);
+  };
+
+  const handleDelete = () => {
+    if (disabled || !onDelete) return;
+    Alert.alert(
+      isExtra ? 'Remove Extra Class' : 'Cancel Period',
+      isExtra
+        ? `Remove extra class "${subjectName}" (${periodRangeLabel}) from today?`
+        : `Mark "${subjectName}" (${periodRangeLabel}) as cancelled for today?`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: isExtra ? 'Remove' : 'Mark Cancelled',
+          style: 'destructive',
+          onPress: () => {
+            Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+            onDelete();
+          },
+        },
+      ]
+    );
+  };
+
   return (
     <View style={[styles.card, { backgroundColor: currentColors.bg, borderColor: currentColors.border }]}>
       <View style={styles.header}>
         <View style={styles.headerLeft}>
           <View style={[styles.periodBadge, { backgroundColor: currentColors.border }]}>
-            <Text style={[styles.periodNum, { color: currentColors.text }]}>{periodBadgeLabel}</Text>
+            <Text style={[styles.periodNum, { color: currentColors.text }]}>
+              {periodBadgeLabel}
+            </Text>
           </View>
           <View style={styles.subjectInfo}>
             <View style={styles.subjectTitleRow}>
@@ -113,10 +143,26 @@ export function PeriodCard({
                   <Text style={styles.labBadgeText}>LAB</Text>
                 </View>
               )}
+              {isExtra && (
+                <View style={styles.extraBadge}>
+                  <Text style={styles.extraBadgeText}>EXTRA</Text>
+                </View>
+              )}
             </View>
             <Text style={styles.timeText}>{timeDisplay}</Text>
           </View>
         </View>
+
+        {onDelete && (
+          <TouchableOpacity
+            onPress={handleDelete}
+            style={styles.trashButton}
+            hitSlop={8}
+            disabled={disabled}
+          >
+            <Ionicons name="trash-outline" size={14} color={Colors.dark.textMuted} />
+          </TouchableOpacity>
+        )}
       </View>
 
       <View style={styles.buttonRow}>
@@ -164,8 +210,8 @@ const styles = StyleSheet.create({
   },
   header: {
     flexDirection: 'row',
-    alignItems: 'center',
     justifyContent: 'space-between',
+    alignItems: 'center',
     marginBottom: Spacing.md,
   },
   headerLeft: {
@@ -174,8 +220,9 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   periodBadge: {
-    width: 36,
+    minWidth: 38,
     height: 36,
+    paddingHorizontal: 8,
     borderRadius: BorderRadius.sm,
     alignItems: 'center',
     justifyContent: 'center',
@@ -191,8 +238,7 @@ const styles = StyleSheet.create({
   subjectTitleRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: Spacing.xs + 2,
-    marginBottom: 2,
+    gap: Spacing.xs,
   },
   subjectName: {
     fontSize: Typography.size.md,
@@ -201,23 +247,41 @@ const styles = StyleSheet.create({
     flexShrink: 1,
   },
   labBadge: {
-    paddingVertical: 1,
     paddingHorizontal: 6,
-    borderRadius: 4,
-    backgroundColor: Colors.warningBg,
+    paddingVertical: 2,
+    borderRadius: BorderRadius.full,
+    backgroundColor: 'rgba(245, 158, 11, 0.16)',
     borderWidth: 1,
-    borderColor: 'rgba(245, 158, 11, 0.35)',
+    borderColor: Colors.amber,
   },
   labBadgeText: {
     fontSize: 10,
     fontWeight: Typography.weight.bold,
     color: Colors.amber,
-    letterSpacing: Typography.letterSpacing.wide,
+    letterSpacing: Typography.letterSpacing.wider,
+  },
+  extraBadge: {
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: BorderRadius.full,
+    backgroundColor: 'rgba(244, 63, 94, 0.16)',
+    borderWidth: 1,
+    borderColor: Colors.rose,
+  },
+  extraBadgeText: {
+    fontSize: 10,
+    fontWeight: Typography.weight.bold,
+    color: Colors.rose,
+    letterSpacing: Typography.letterSpacing.wider,
   },
   timeText: {
     fontSize: Typography.size.xs,
     color: Colors.dark.textMuted,
-    letterSpacing: Typography.letterSpacing.wide,
+    marginTop: 2,
+  },
+  trashButton: {
+    padding: Spacing.xs,
+    marginLeft: Spacing.sm,
   },
   buttonRow: {
     flexDirection: 'row',
@@ -228,12 +292,12 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 4,
+    gap: 5,
     paddingVertical: Spacing.sm,
     borderRadius: BorderRadius.sm,
     borderWidth: 1,
     borderColor: Colors.dark.border,
-    backgroundColor: 'transparent',
+    backgroundColor: 'rgba(255, 255, 255, 0.03)',
   },
   activeButton: {
     borderWidth: 1,
@@ -243,6 +307,6 @@ const styles = StyleSheet.create({
     fontWeight: Typography.weight.medium,
   },
   activeButtonText: {
-    color: '#fff',
+    fontWeight: Typography.weight.bold,
   },
 });

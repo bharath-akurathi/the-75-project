@@ -10,21 +10,21 @@ import {
   Alert,
 } from 'react-native';
 import { useSQLiteContext } from 'expo-sqlite';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useRouter, useFocusEffect } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import * as Haptics from 'expo-haptics';
 import DateTimePicker from '@react-native-community/datetimepicker';
 import { Colors } from '@/theme/colors';
 import { Typography } from '@/theme/typography';
 import { Spacing, BorderRadius } from '@/theme/spacing';
-import { getExamPeriods, addExamPeriod, deleteExamPeriod, type ExamPeriod } from '@/database/queries';
+import { getExamPeriods, addExamPeriod, deleteExamPeriod, type ExamPeriod } from '@/lib/database/queries';
 import { formatDate, parseDate, formatDateDisplay } from '@/utils/dateHelpers';
 
 export default function ManageExamsScreen() {
   const router = useRouter();
-  const insets = useSafeAreaInsets();
   const db = useSQLiteContext();
+  const insets = useSafeAreaInsets();
   const [exams, setExams] = useState<ExamPeriod[]>([]);
   
   const [name, setName] = useState('');
@@ -59,7 +59,7 @@ export default function ManageExamsScreen() {
     await loadExams();
   };
 
-  const handleDelete = async (id: number) => {
+  const handleDelete = async (id: string) => {
     await deleteExamPeriod(db, id);
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     await loadExams();
@@ -75,13 +75,7 @@ export default function ManageExamsScreen() {
         <Text style={styles.headerTitle}>Exam Modes</Text>
       </View>
 
-      <ScrollView
-        style={styles.content}
-        contentContainerStyle={[
-          styles.contentInner,
-          { paddingBottom: Spacing['3xl'] + insets.bottom },
-        ]}
-      >
+      <ScrollView style={styles.content} contentContainerStyle={styles.contentInner}>
         <Text style={styles.description}>
           During an exam phase, attendance tracking is paused so you can focus on studying.
         </Text>
@@ -186,6 +180,7 @@ const styles = StyleSheet.create({
   header: {
     flexDirection: 'row',
     alignItems: 'center',
+    paddingTop: 60,
     paddingBottom: Spacing.base,
     paddingHorizontal: Spacing.xl,
     backgroundColor: Colors.dark.bgElevated,

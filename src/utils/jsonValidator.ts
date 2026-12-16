@@ -1,7 +1,7 @@
 /**
  * The 75 Project — JSON Timetable Validator
- * Validates JSON output from LLM timetable extraction
- * Handles free periods (---) and lab detection (is_lab)
+ * Validates JSON output from LLM timetable extraction or backend parser
+ * Handles free periods (---), lab detection (is_lab), and multi-period spans
  */
 
 export interface RawTimetableSlot {
@@ -10,6 +10,9 @@ export interface RawTimetableSlot {
   end_period_number?: number;
   subject_raw: string;
   is_lab: boolean;
+  start_time?: string | null;
+  end_time?: string | null;
+  room?: string | null;
 }
 
 export interface ValidatedTimetableData {
@@ -33,7 +36,6 @@ function isFreePeriod(subject: string): boolean {
 }
 
 export function validateTimetableJson(jsonString: string): ValidationResult {
-  // Try to parse JSON
   let parsed: unknown;
   try {
     parsed = JSON.parse(jsonString.trim());
@@ -41,8 +43,7 @@ export function validateTimetableJson(jsonString: string): ValidationResult {
     return { valid: false, error: 'Invalid JSON. Please check formatting and try again.' };
   }
 
-  // Check top-level structure
-  if (!parsed || typeof parsed !== 'object') {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     return { valid: false, error: 'JSON must be an object with a "slots" array.' };
   }
 
@@ -56,7 +57,6 @@ export function validateTimetableJson(jsonString: string): ValidationResult {
     return { valid: false, error: 'The "slots" array is empty. No classes found.' };
   }
 
-  // Validate each slot
   const validatedSlots: RawTimetableSlot[] = [];
 
   for (let i = 0; i < obj.slots.length; i++) {
@@ -66,12 +66,10 @@ export function validateTimetableJson(jsonString: string): ValidationResult {
     }
     const slot = rawEntry as Record<string, unknown>;
 
-    // Check required fields
     if (typeof slot.day !== 'string') {
       return { valid: false, error: `Slot ${i + 1}: "day" must be a string.` };
     }
 
-    // Normalize day name
     const trimmedDay = slot.day.trim();
     const normalizedDay = trimmedDay.charAt(0).toUpperCase() + trimmedDay.slice(1).toLowerCase();
     if (!VALID_DAYS.includes(normalizedDay)) {
@@ -101,20 +99,32 @@ export function validateTimetableJson(jsonString: string): ValidationResult {
       if (slot.end_period_number > slot.period_number) {
         endPeriodNumber = slot.end_period_number;
       }
+    } else if (slot.period_span !== undefined && slot.period_span !== null) {
+      if (
+        typeof slot.period_span !== 'number' ||
+        !Number.isInteger(slot.period_span) ||
+        slot.period_span < 1
+      ) {
+        return {
+          valid: false,
+          error: `Slot ${i + 1}: "period_span" must be a positive whole number.`,
+        };
+      }
+      if (slot.period_span > 1) {
+        endPeriodNumber = slot.period_number + slot.period_span - 1;
+      }
     }
 
     if (typeof slot.subject_raw !== 'string') {
       return { valid: false, error: `Slot ${i + 1}: "subject_raw" must be a string.` };
     }
 
-    // Skip free periods (---, ..., etc.)
     if (isFreePeriod(slot.subject_raw)) {
       continue;
     }
 
-    // Detect lab: either explicit is_lab field, or name contains "lab"
-    const isLab = slot.is_lab === true ||
-      slot.subject_raw.toLowerCase().includes('lab');
+    const isLab =
+      slot.is_lab === true || slot.subject_raw.toLowerCase().includes('lab');
 
     validatedSlots.push({
       day: normalizedDay,
@@ -122,6 +132,15 @@ export function validateTimetableJson(jsonString: string): ValidationResult {
       ...(endPeriodNumber !== undefined ? { end_period_number: endPeriodNumber } : {}),
       subject_raw: slot.subject_raw.trim(),
       is_lab: isLab,
+      ...(typeof slot.start_time === 'string' && slot.start_time.trim()
+        ? { start_time: slot.start_time.trim() }
+        : {}),
+      ...(typeof slot.end_time === 'string' && slot.end_time.trim()
+        ? { end_time: slot.end_time.trim() }
+        : {}),
+      ...(typeof slot.room === 'string' && slot.room.trim()
+        ? { room: slot.room.trim() }
+        : {}),
     });
   }
 
@@ -141,7 +160,6 @@ export function validateTimetableJson(jsonString: string): ValidationResult {
 export function extractUniqueSubjects(data: ValidatedTimetableData): { name: string; isLab: boolean }[] {
   const subjectMap = new Map<string, boolean>();
   for (const slot of data.slots) {
-    // If any slot for this subject is marked as lab, the subject is a lab
     const existing = subjectMap.get(slot.subject_raw);
     subjectMap.set(slot.subject_raw, existing || slot.is_lab);
   }

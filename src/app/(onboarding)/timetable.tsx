@@ -13,8 +13,9 @@ import {
   TextInput,
   Alert,
 } from 'react-native';
-import { useRouter } from 'expo-router';
+import { useRouter, useFocusEffect } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useAuth } from '@/lib/auth/AuthContext';
 import { useSQLiteContext } from 'expo-sqlite';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import * as Haptics from 'expo-haptics';
@@ -22,23 +23,28 @@ import {
   addSubject,
   addSlot,
   getAllSubjects,
-  getActiveSlots,
+  getAllSlots,
   importTimetableData,
   SlotConflictError,
-} from '@/database/queries';
+} from '@/lib/database/queries';
 import { validateTimetableJson } from '@/utils/jsonValidator';
+import { CloneModal } from '@/components/CloneModal';
+import { ImageUploadModal } from '@/components/ImageUploadModal';
 import { JsonPasteModal } from '@/components/JsonPasteModal';
 import { Colors } from '@/theme/colors';
 import { Typography } from '@/theme/typography';
 import { Spacing, BorderRadius } from '@/theme/spacing';
-import type { Subject, TimetableSlotWithSubject } from '@/database/queries';
+import type { Subject, TimetableSlotWithSubject } from '@/lib/database/queries';
 
 const DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
 export default function TimetableScreen() {
   const router = useRouter();
-  const insets = useSafeAreaInsets();
   const db = useSQLiteContext();
+  const insets = useSafeAreaInsets();
+  const { mode } = useAuth();
+  const [showCloneModal, setShowCloneModal] = useState(false);
+  const [showImageModal, setShowImageModal] = useState(false);
   const [showJsonModal, setShowJsonModal] = useState(false);
   const [subjects, setSubjects] = useState<Subject[]>([]);
   const [slots, setSlots] = useState<TimetableSlotWithSubject[]>([]);
@@ -50,10 +56,16 @@ export default function TimetableScreen() {
 
   const refreshData = useCallback(async () => {
     const s = await getAllSubjects(db);
-    const sl = await getActiveSlots(db);
+    const sl = await getAllSlots(db);
     setSubjects(s);
     setSlots(sl);
   }, [db]);
+
+  useFocusEffect(
+    useCallback(() => {
+      refreshData();
+    }, [refreshData])
+  );
 
   const handleJsonImport = async (jsonString: string) => {
     const result = validateTimetableJson(jsonString);
@@ -63,6 +75,17 @@ export default function TimetableScreen() {
     }
 
     const parsedData = result.data;
+    const finishSuccess = async (res: Awaited<ReturnType<typeof importTimetableData>>) => {
+      setShowJsonModal(false);
+      setShowCloneModal(false);
+      setShowImageModal(false);
+      await refreshData();
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      Alert.alert(
+        'Success!',
+        `Added ${res.addedSlots} slot(s) (${res.importedSubjects} new subject(s), ${res.replacedSlots} replaced, ${res.skippedDuplicates} unchanged).`
+      );
+    };
 
     try {
       const importRes = await importTimetableData(db, parsedData, {
@@ -71,29 +94,30 @@ export default function TimetableScreen() {
       });
 
       if (importRes.conflicts.length > 0) {
-        const sample = importRes.conflicts
+        const preview = importRes.conflicts
           .slice(0, 3)
-          .map((c) => `${c.day} P${c.periodNum}: ${c.existingSubjectName} -> ${c.incomingSubjectName}`)
+          .map((c) => {
+            const pLabel =
+              c.endPeriodNum && c.endPeriodNum > c.periodNum
+                ? `P${c.periodNum}-${c.endPeriodNum}`
+                : `P${c.periodNum}`;
+            return `${c.day} ${pLabel}: ${c.existingSubjectName} -> ${c.incomingSubjectName}`;
+          })
           .join('\n');
         Alert.alert(
           'Schedule Conflict',
-          `Some periods already have a different subject:\n${sample}`,
+          `Some periods overlap with existing slots:\n${preview}`,
           [
             { text: 'Cancel', style: 'cancel' },
             {
               text: 'Replace Existing',
+              style: 'destructive',
               onPress: async () => {
                 const resolved = await importTimetableData(db, parsedData, {
                   effectiveFrom: null,
                   onConflict: 'replace_retrospective',
                 });
-                setShowJsonModal(false);
-                await refreshData();
-                Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-                Alert.alert(
-                  'Success!',
-                  `Imported ${resolved.addedSlots} slot(s) (${resolved.replacedSlots} replaced, ${resolved.skippedDuplicates} unchanged).`
-                );
+                await finishSuccess(resolved);
               },
             },
           ]
@@ -101,22 +125,16 @@ export default function TimetableScreen() {
         return;
       }
 
-      setShowJsonModal(false);
-      await refreshData();
-      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-      Alert.alert(
-        'Success!',
-        `Imported ${importRes.importedSubjects} new subject(s) and ${importRes.addedSlots} slot(s).`
-      );
-    } catch (error) {
-      const message = error instanceof Error ? error.message : 'Failed to import timetable. Please try again.';
-      Alert.alert('Import Error', message);
+      await finishSuccess(importRes);
+    } catch (error: any) {
+      console.error('Import error details:', error);
+      Alert.alert('Import Error', error?.message || 'Failed to import timetable.');
     }
   };
 
   const handleManualAdd = async () => {
-    const trimmedPeriod = newPeriod.trim();
     const trimmedSubject = newSubject.trim();
+    const trimmedPeriod = newPeriod.trim();
     if (!trimmedSubject || !trimmedPeriod) {
       Alert.alert('Incomplete', 'Please fill in subject name and period number.');
       return;
@@ -126,7 +144,6 @@ export default function TimetableScreen() {
       Alert.alert('Invalid Period', 'Period must be a positive whole number.');
       return;
     }
-
     const periodNum = Number(trimmedPeriod);
     if (!Number.isInteger(periodNum) || periodNum < 1) {
       Alert.alert('Invalid Period', 'Period must be a positive whole number.');
@@ -134,17 +151,15 @@ export default function TimetableScreen() {
     }
 
     try {
-      let subjectId: number;
       const existing = subjects.find(
-        s => s.name.toLowerCase() === trimmedSubject.toLowerCase()
+        (s) => s.name.toLowerCase() === trimmedSubject.toLowerCase()
       );
-      if (existing) {
-        subjectId = existing.id;
-      } else {
-        subjectId = await addSubject(db, trimmedSubject);
-      }
+      const isLabSubject = trimmedSubject.toLowerCase().includes('lab');
+      const subjectId = existing
+        ? existing.id
+        : await addSubject(db, trimmedSubject, isLabSubject ? 'lab' : 'theory');
 
-      await addSlot(db, newDay, periodNum, subjectId);
+      await addSlot(db, newDay, periodNum, subjectId, { effectiveFrom: null });
       await refreshData();
       setNewSubject('');
       setNewPeriod('');
@@ -152,24 +167,30 @@ export default function TimetableScreen() {
     } catch (error) {
       if (error instanceof SlotConflictError) {
         Alert.alert(
-          'Period Already Occupied',
-          `${error.day} Period ${error.periodNum} is currently assigned to ${error.existingSubjectName}. Replace it?`,
+          'Period Conflict',
+          `${error.day} Period ${error.periodNum} overlaps with ${error.existingSubjectName}. Replace it?`,
           [
             { text: 'Cancel', style: 'cancel' },
             {
-              text: 'Replace',
+              text: 'Replace Existing',
+              style: 'destructive',
               onPress: async () => {
-                const refreshedSubjects = await getAllSubjects(db);
-                const target = refreshedSubjects.find(
+                const latestSubjects = await getAllSubjects(db);
+                const existing = latestSubjects.find(
                   (s) => s.name.toLowerCase() === trimmedSubject.toLowerCase()
                 );
-                const subjectId = target ? target.id : await addSubject(db, trimmedSubject);
-                await addSlot(db, newDay, periodNum, subjectId, {
+                const isLabSubject = trimmedSubject.toLowerCase().includes('lab');
+                const sid = existing
+                  ? existing.id
+                  : await addSubject(db, trimmedSubject, isLabSubject ? 'lab' : 'theory');
+                await addSlot(db, newDay, periodNum, sid, {
+                  effectiveFrom: null,
                   onConflict: 'replace_retrospective',
                 });
                 await refreshData();
                 setNewSubject('');
                 setNewPeriod('');
+                Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
               },
             },
           ]
@@ -203,7 +224,7 @@ export default function TimetableScreen() {
   }
 
   return (
-    <View style={[styles.container, { paddingTop: Math.max(insets.top, 20) + Spacing['2xl'] }]}>
+    <View style={[styles.container, { paddingTop: Math.max(insets.top, 40) + Spacing.lg }]}>
       <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
         <Text style={styles.stepLabel}>STEP 4 OF 4</Text>
         <Text style={styles.title}>Your Timetable</Text>
@@ -213,13 +234,42 @@ export default function TimetableScreen() {
 
         {/* Import Options */}
         <View style={styles.optionsRow}>
+          {mode === 'guest' ? (
+            <TouchableOpacity
+              style={styles.optionButton}
+              onPress={() => setShowJsonModal(true)}
+            >
+              <Ionicons name="code-slash-outline" size={22} color={Colors.amber} />
+              <Text style={styles.optionButtonTitle}>Paste JSON</Text>
+              <Text style={styles.optionButtonSub}>Raw Data</Text>
+            </TouchableOpacity>
+          ) : (
+            <TouchableOpacity
+              style={styles.optionButton}
+              onPress={() => setShowImageModal(true)}
+            >
+              <Ionicons name="camera" size={22} color={Colors.amber} />
+              <Text style={styles.optionButtonTitle}>AI Import</Text>
+              <Text style={styles.optionButtonSub}>Scan Image</Text>
+            </TouchableOpacity>
+          )}
+
           <TouchableOpacity
             style={styles.optionButton}
-            onPress={() => setShowJsonModal(true)}
+            onPress={() => {
+              if (mode === 'guest') {
+                Alert.alert(
+                  'Sign In Required',
+                  'Cloning a shared timetable by code requires a signed-in account. You can use Paste JSON or Manual entry in Guest Mode.'
+                );
+                return;
+              }
+              setShowCloneModal(true);
+            }}
           >
-            <Ionicons name="sparkles" size={22} color={Colors.amber} />
-            <Text style={styles.optionButtonTitle}>AI Import</Text>
-            <Text style={styles.optionButtonSub}>Paste JSON</Text>
+            <Ionicons name="people-outline" size={22} color={Colors.success} />
+            <Text style={styles.optionButtonTitle}>Clone</Text>
+            <Text style={styles.optionButtonSub}>Share Code</Text>
           </TouchableOpacity>
 
           <TouchableOpacity
@@ -228,7 +278,7 @@ export default function TimetableScreen() {
           >
             <Ionicons name="create-outline" size={22} color={Colors.rose} />
             <Text style={styles.optionButtonTitle}>Manual</Text>
-            <Text style={styles.optionButtonSub}>Add one-by-one</Text>
+            <Text style={styles.optionButtonSub}>One-by-one</Text>
           </TouchableOpacity>
         </View>
 
@@ -303,7 +353,11 @@ export default function TimetableScreen() {
                     .sort((a, b) => a.period_num - b.period_num)
                     .map((slot) => (
                       <View key={slot.id} style={styles.slotChip}>
-                        <Text style={styles.slotChipPeriod}>P{slot.period_num}</Text>
+                        <Text style={styles.slotChipPeriod}>
+                          {slot.end_period_num && slot.end_period_num > slot.period_num
+                            ? `P${slot.period_num}-${slot.end_period_num}`
+                            : `P${slot.period_num}`}
+                        </Text>
                         <Text style={styles.slotChipName} numberOfLines={1}>{slot.subject_name}</Text>
                       </View>
                     ))}
@@ -314,7 +368,7 @@ export default function TimetableScreen() {
         )}
       </ScrollView>
 
-      <View style={[styles.footer, { paddingBottom: Math.max(insets.bottom, Spacing.xl) + Spacing.lg }]}>
+      <View style={[styles.footer, { paddingBottom: Math.max(insets.bottom, Spacing['2xl']) + Spacing.base }]}>
         <TouchableOpacity style={styles.backButton} onPress={() => router.back()}>
           <Ionicons name="arrow-back" size={20} color={Colors.dark.textSecondary} />
           <Text style={styles.backText}>Back</Text>
@@ -331,6 +385,16 @@ export default function TimetableScreen() {
         onClose={() => setShowJsonModal(false)}
         onImport={handleJsonImport}
       />
+      <CloneModal
+        visible={showCloneModal}
+        onClose={() => setShowCloneModal(false)}
+        onImport={handleJsonImport}
+      />
+      <ImageUploadModal
+        visible={showImageModal}
+        onClose={() => setShowImageModal(false)}
+        onImport={handleJsonImport}
+      />
     </View>
   );
 }
@@ -339,6 +403,7 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: Colors.dark.bg,
+    paddingTop: 70,
   },
   scroll: {
     flex: 1,
@@ -511,7 +576,7 @@ const styles = StyleSheet.create({
     fontSize: Typography.size.xs,
     fontWeight: Typography.weight.bold,
     color: Colors.rose,
-    width: 24,
+    minWidth: 34,
   },
   slotChipName: {
     fontSize: Typography.size.sm,

@@ -1,6 +1,6 @@
 /**
  * The 75 Project — Insights Screen (The Bunk Meter)
- * Shows aggregate or per-subject attendance stats
+ * Shows aggregate or per-subject attendance stats, 5-week heatmap, and subject deep links
  */
 
 import React, { useState, useCallback } from 'react';
@@ -12,20 +12,23 @@ import {
   RefreshControl,
   TouchableOpacity,
 } from 'react-native';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useSQLiteContext } from 'expo-sqlite';
 import { useFocusEffect, useRouter } from 'expo-router';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import * as Haptics from 'expo-haptics';
-import { getPreferences, setCalculationMode } from '@/database/queries';
+import { getPreferences, setCalculationMode } from '@/lib/database/queries';
 import {
   calculateAggregate,
   calculatePerSubject,
+  getHeatmapData,
   type AggregateResult,
+  type HeatmapDay,
   type SubjectResult,
-} from '@/database/calculations';
+} from '@/lib/database/calculations';
 import { AttendanceRing } from '@/components/AttendanceRing';
 import { SubjectRow } from '@/components/SubjectRow';
+import { CalendarHeatmap } from '@/components/CalendarHeatmap';
 import { EmptyState } from '@/components/EmptyState';
 import { Logo } from '@/components/Logo';
 import { Colors } from '@/theme/colors';
@@ -39,6 +42,7 @@ export default function InsightsScreen() {
   const [mode, setMode] = useState<'aggregate' | 'per_subject'>('aggregate');
   const [aggregateData, setAggregateData] = useState<AggregateResult | null>(null);
   const [subjectData, setSubjectData] = useState<SubjectResult[]>([]);
+  const [heatmapData, setHeatmapData] = useState<HeatmapDay[]>([]);
   const [refreshing, setRefreshing] = useState(false);
   const [hasData, setHasData] = useState(false);
 
@@ -51,9 +55,12 @@ export default function InsightsScreen() {
       return;
     }
 
-    // Always fetch per-subject data so we can show it in both modes
-    const subjectResults = await calculatePerSubject(db, prefs.semester_start);
+    const [subjectResults, heatmap] = await Promise.all([
+      calculatePerSubject(db, prefs.semester_start),
+      getHeatmapData(db, prefs.semester_start),
+    ]);
     setSubjectData(subjectResults);
+    setHeatmapData(heatmap);
 
     if (prefs.calculation_mode === 'aggregate') {
       const result = await calculateAggregate(db, prefs.semester_start);
@@ -72,19 +79,18 @@ export default function InsightsScreen() {
 
   const onRefresh = async () => {
     setRefreshing(true);
-    await loadData();
-    setRefreshing(false);
+    try {
+      await loadData();
+    } finally {
+      setRefreshing(false);
+    }
   };
 
   const handleSwitchMode = async (nextMode: 'aggregate' | 'per_subject') => {
-    if (nextMode === mode) return;
+    if (mode === nextMode) return;
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     await setCalculationMode(db, nextMode);
     await loadData();
-  };
-
-  const handleOpenSubject = (subjectId: number) => {
-    router.push({ pathname: '/manage-subjects', params: { subjectId: String(subjectId) } });
   };
 
   const getBunkMeterColor = (safeBunks: number) => {
@@ -95,40 +101,36 @@ export default function InsightsScreen() {
 
   return (
     <View style={styles.container}>
-      {/* Header */}
       <View style={[styles.header, { paddingTop: Math.max(insets.top, 20) + Spacing.sm }]}>
-        <View style={styles.headerTopRow}>
-          <View style={styles.headerRow}>
-            <Logo size={28} />
-            <Text style={styles.headerTitle}>Insights</Text>
-          </View>
-          <View style={styles.modeToggleGroup}>
-            {(
-              [
-                { key: 'aggregate', label: 'Aggregate' },
-                { key: 'per_subject', label: 'Per-Subject' },
-              ] as const
-            ).map((option) => {
-              const active = mode === option.key;
-              return (
-                <TouchableOpacity
-                  key={option.key}
-                  style={[styles.modeToggleChip, active && styles.modeToggleChipActive]}
-                  onPress={() => handleSwitchMode(option.key)}
-                >
-                  <Text style={[styles.modeToggleText, active && styles.modeToggleTextActive]}>
-                    {option.label}
-                  </Text>
-                </TouchableOpacity>
-              );
-            })}
-          </View>
+        <View style={styles.headerRow}>
+          <Logo size={28} />
+          <Text style={styles.headerTitle}>Insights</Text>
+        </View>
+        <View style={styles.modeToggleRow}>
+          {(['aggregate', 'per_subject'] as const).map((option) => {
+            const active = mode === option;
+            return (
+              <TouchableOpacity
+                key={option}
+                style={[styles.modePill, active && styles.modePillActive]}
+                onPress={() => handleSwitchMode(option)}
+                activeOpacity={0.8}
+              >
+                <Text style={[styles.modePillText, active && styles.modePillTextActive]}>
+                  {option === 'aggregate' ? 'Aggregate' : 'Per-Subject'}
+                </Text>
+              </TouchableOpacity>
+            );
+          })}
         </View>
       </View>
 
       <ScrollView
         style={styles.content}
-        contentContainerStyle={styles.contentInner}
+        contentContainerStyle={[
+          styles.contentInner,
+          { paddingBottom: Spacing['4xl'] + insets.bottom },
+        ]}
         showsVerticalScrollIndicator={false}
         refreshControl={
           <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={Colors.rose} />
@@ -142,7 +144,6 @@ export default function InsightsScreen() {
           />
         ) : mode === 'aggregate' && aggregateData ? (
           <>
-            {/* Central Ring */}
             <View style={styles.ringSection}>
               <AttendanceRing
                 percentage={aggregateData.percentage}
@@ -150,30 +151,28 @@ export default function InsightsScreen() {
                 held={aggregateData.totalHeld}
                 size={200}
                 label="Overall Attendance"
-                sublabel={
-                  aggregateData.totalHeld > 0
-                    ? `${aggregateData.totalAttended} / ${aggregateData.totalHeld} classes`
-                    : 'No classes held yet'
-                }
+                sublabel={`${aggregateData.totalAttended} / ${aggregateData.totalHeld} classes`}
               />
             </View>
 
-            {/* Bunk Meter */}
             <View style={styles.bunkMeterCard}>
               <Text style={styles.bunkMeterLabel}>THE BUNK METER</Text>
               <View style={styles.bunkMeterCenter}>
                 {aggregateData.totalHeld === 0 ? (
                   <>
                     <Text style={[styles.bunkMeterNumber, { color: Colors.dark.textMuted }]}>
-                      0
+                      —
                     </Text>
-                    <Text style={styles.bunkMeterUnit}>
-                      No classes held yet
-                    </Text>
+                    <Text style={styles.bunkMeterUnit}>No classes held yet</Text>
                   </>
                 ) : aggregateData.isEligible ? (
                   <>
-                    <Text style={[styles.bunkMeterNumber, { color: getBunkMeterColor(aggregateData.safeBunks) }]}>
+                    <Text
+                      style={[
+                        styles.bunkMeterNumber,
+                        { color: getBunkMeterColor(aggregateData.safeBunks) },
+                      ]}
+                    >
                       {aggregateData.safeBunks}
                     </Text>
                     <Text style={styles.bunkMeterUnit}>
@@ -193,7 +192,6 @@ export default function InsightsScreen() {
               </View>
             </View>
 
-            {/* Stats Grid */}
             <View style={styles.statsGrid}>
               <View style={styles.statCard}>
                 <Ionicons name="school-outline" size={20} color={Colors.amber} />
@@ -207,18 +205,23 @@ export default function InsightsScreen() {
               </View>
               <View style={styles.statCard}>
                 <Ionicons name="close-circle-outline" size={20} color={Colors.absent.text} />
-                <Text style={styles.statValue}>{aggregateData.totalHeld - aggregateData.totalAttended}</Text>
+                <Text style={styles.statValue}>
+                  {aggregateData.totalHeld - aggregateData.totalAttended}
+                </Text>
                 <Text style={styles.statLabel}>Missed</Text>
               </View>
             </View>
 
-            {/* Per-Subject List in Aggregate Mode */}
+            <View style={{ marginTop: Spacing.xl }}>
+              <CalendarHeatmap data={heatmapData} />
+            </View>
+
             <View style={{ marginTop: Spacing.xl }}>
               <Text style={styles.sectionTitle}>Per-Subject Breakdown</Text>
               <Text style={styles.sectionSubtitle}>
-                Sorted by attendance — lowest first
+                Lowest first · Tap a subject for daily log
               </Text>
-              
+
               {subjectData.map((subject) => (
                 <SubjectRow
                   key={subject.subjectId}
@@ -228,17 +231,25 @@ export default function InsightsScreen() {
                   classesNeeded={subject.classesNeeded}
                   held={subject.held}
                   attended={subject.attended}
-                  onPress={() => handleOpenSubject(subject.subjectId)}
+                  onPress={() =>
+                    router.push({
+                      pathname: '/manage-subjects',
+                      params: { subjectId: subject.subjectId },
+                    })
+                  }
                 />
               ))}
             </View>
           </>
         ) : (
           <>
-            {/* Per-Subject List */}
+            <View style={{ marginBottom: Spacing.xl }}>
+              <CalendarHeatmap data={heatmapData} />
+            </View>
+
             <Text style={styles.sectionTitle}>Subjects by Risk</Text>
             <Text style={styles.sectionSubtitle}>
-              Sorted by attendance — lowest first
+              Lowest first · Tap a subject for daily log
             </Text>
 
             {subjectData.map((subject) => (
@@ -250,7 +261,12 @@ export default function InsightsScreen() {
                 classesNeeded={subject.classesNeeded}
                 held={subject.held}
                 attended={subject.attended}
-                onPress={() => handleOpenSubject(subject.subjectId)}
+                onPress={() =>
+                  router.push({
+                    pathname: '/manage-subjects',
+                    params: { subjectId: subject.subjectId },
+                  })
+                }
               />
             ))}
           </>
@@ -272,46 +288,41 @@ const styles = StyleSheet.create({
     borderBottomWidth: 1,
     borderBottomColor: Colors.dark.border,
   },
-  headerTopRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: Spacing.sm,
-  },
   headerRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: Spacing.md,
+    marginBottom: Spacing.sm,
   },
   headerTitle: {
     fontSize: Typography.size.lg,
     fontWeight: Typography.weight.bold,
     color: Colors.dark.text,
   },
-  modeToggleGroup: {
+  modeToggleRow: {
     flexDirection: 'row',
     backgroundColor: Colors.dark.bgCard,
     borderRadius: BorderRadius.md,
     padding: 3,
     borderWidth: 1,
     borderColor: Colors.dark.border,
+    alignSelf: 'flex-start',
   },
-  modeToggleChip: {
+  modePill: {
     paddingVertical: 5,
-    paddingHorizontal: Spacing.sm + 2,
+    paddingHorizontal: Spacing.md,
     borderRadius: BorderRadius.sm,
   },
-  modeToggleChipActive: {
+  modePillActive: {
     backgroundColor: Colors.rose,
   },
-  modeToggleText: {
+  modePillText: {
     fontSize: Typography.size.xs,
-    fontWeight: Typography.weight.medium,
-    color: Colors.dark.textSecondary,
-  },
-  modeToggleTextActive: {
-    color: '#fff',
     fontWeight: Typography.weight.semibold,
+    color: Colors.dark.textMuted,
+  },
+  modePillTextActive: {
+    color: '#fff',
   },
   content: {
     flex: 1,

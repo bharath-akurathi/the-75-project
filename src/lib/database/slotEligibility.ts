@@ -1,8 +1,9 @@
 export interface EligibleSlotInput {
-  id?: number;
+  id?: string | number;
   period_num: number;
   end_period_num?: number | null;
-  subject_id: number;
+  subject_id: string | number;
+  subject_name?: string;
   effective_from?: string | null;
   effective_to?: string | null;
   needs_resolution?: number;
@@ -26,7 +27,13 @@ export function selectEligibleSlotsForDay<T extends EligibleSlotInput>(
       }
       return true;
     })
-    .sort((a, b) => a.period_num - b.period_num || (a.id ?? 0) - (b.id ?? 0));
+    .sort((a, b) => {
+      if (a.period_num !== b.period_num) return a.period_num - b.period_num;
+      if (a.subject_name && b.subject_name && a.subject_name !== b.subject_name) {
+        return a.subject_name.localeCompare(b.subject_name);
+      }
+      return String(a.id ?? '').localeCompare(String(b.id ?? ''));
+    });
 
   const selected: T[] = [];
   const occupiedPeriods = new Set<number>();

@@ -5,29 +5,32 @@
 import React from 'react';
 import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
 import { useRouter } from 'expo-router';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useSQLiteContext } from 'expo-sqlite';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import * as Haptics from 'expo-haptics';
-import { setOnboardingComplete } from '@/database/queries';
+import { setOnboardingComplete } from '@/lib/database/queries';
 import { Logo } from '@/components/Logo';
 import { Colors } from '@/theme/colors';
 import { Typography } from '@/theme/typography';
 import { Spacing, BorderRadius } from '@/theme/spacing';
+import { initializeNotifications } from '@/lib/notifications/scheduler';
 
 export default function DoneScreen() {
   const router = useRouter();
-  const insets = useSafeAreaInsets();
   const db = useSQLiteContext();
 
   const handleFinish = async () => {
+    // Request notification permissions before entering app
+    const { hasPermission } = await initializeNotifications();
+    console.log('Push notification permission:', hasPermission);
+
     await setOnboardingComplete(db);
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
     router.replace('/(tabs)');
   };
 
   return (
-    <View style={[styles.container, { paddingTop: Math.max(insets.top, 20) + Spacing['4xl'] }]}>
+    <View style={styles.container}>
       <View style={styles.content}>
         <View style={styles.successIcon}>
           <Ionicons name="checkmark-circle" size={72} color={Colors.success} />
@@ -62,7 +65,7 @@ export default function DoneScreen() {
         <Logo size={60} />
       </View>
 
-      <View style={[styles.footer, { paddingBottom: Math.max(insets.bottom, Spacing.xl) + Spacing.lg }]}>
+      <View style={styles.footer}>
         <TouchableOpacity style={styles.ctaButton} onPress={handleFinish} activeOpacity={0.8}>
           <Text style={styles.ctaText}>Start Tracking</Text>
           <Ionicons name="rocket-outline" size={20} color="#fff" />
@@ -77,6 +80,7 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: Colors.dark.bg,
     justifyContent: 'space-between',
+    paddingTop: 100,
   },
   content: {
     paddingHorizontal: Spacing['2xl'],

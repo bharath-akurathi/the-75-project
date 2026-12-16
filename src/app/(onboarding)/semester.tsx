@@ -5,11 +5,11 @@
 import React, { useState } from 'react';
 import { View, Text, TouchableOpacity, StyleSheet, Platform, Alert } from 'react-native';
 import { useRouter } from 'expo-router';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useSQLiteContext } from 'expo-sqlite';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import DateTimePicker from '@react-native-community/datetimepicker';
 import Ionicons from '@expo/vector-icons/Ionicons';
-import { setSemesterStart, setSemesterEnd } from '@/database/queries';
+import { setSemesterStart, setSemesterEnd } from '@/lib/database/queries';
 import { formatDate, formatDateDisplay } from '@/utils/dateHelpers';
 import { Colors } from '@/theme/colors';
 import { Typography } from '@/theme/typography';
@@ -17,8 +17,8 @@ import { Spacing, BorderRadius } from '@/theme/spacing';
 
 export default function SemesterScreen() {
   const router = useRouter();
-  const insets = useSafeAreaInsets();
   const db = useSQLiteContext();
+  const insets = useSafeAreaInsets();
   const [startDate, setStartDate] = useState(new Date());
   const [endDate, setEndDate] = useState(new Date(new Date().setMonth(new Date().getMonth() + 6)));
   const [showStartPicker, setShowStartPicker] = useState(Platform.OS === 'ios');
@@ -38,7 +38,7 @@ export default function SemesterScreen() {
     const startStr = formatDate(startDate);
     const endStr = formatDate(endDate);
     if (startStr > endStr) {
-      Alert.alert('Invalid Dates', 'Semester start date cannot be after the semester end date.');
+      Alert.alert('Invalid Dates', 'Semester start date must be on or before end date.');
       return;
     }
     await setSemesterStart(db, startStr);
@@ -47,7 +47,7 @@ export default function SemesterScreen() {
   };
 
   return (
-    <View style={[styles.container, { paddingTop: Math.max(insets.top, 20) + Spacing['2xl'] }]}>
+    <View style={[styles.container, { paddingTop: Math.max(insets.top, 40) + Spacing.lg }]}>
       <View style={styles.content}>
         <Text style={styles.stepLabel}>STEP 2 OF 4</Text>
         <Text style={styles.title}>Semester Dates</Text>
@@ -118,7 +118,7 @@ export default function SemesterScreen() {
         )}
       </View>
 
-      <View style={[styles.footer, { paddingBottom: Math.max(insets.bottom, Spacing.xl) + Spacing.lg }]}>
+      <View style={[styles.footer, { paddingBottom: Math.max(insets.bottom, Spacing['2xl']) + Spacing.base }]}>
         <TouchableOpacity style={styles.backButton} onPress={() => router.back()}>
           <Ionicons name="arrow-back" size={20} color={Colors.dark.textSecondary} />
           <Text style={styles.backText}>Back</Text>
@@ -138,6 +138,7 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: Colors.dark.bg,
     justifyContent: 'space-between',
+    paddingTop: 70,
   },
   content: {
     paddingHorizontal: Spacing['2xl'],
