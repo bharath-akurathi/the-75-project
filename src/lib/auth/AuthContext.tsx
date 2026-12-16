@@ -1,5 +1,5 @@
 import React, { createContext, useContext, useEffect, useState, useCallback } from 'react';
-import { supabase } from './supabase';
+import { isSupabaseConfigured, supabase } from './supabase';
 import * as Crypto from 'expo-crypto';
 import Constants from 'expo-constants';
 import type { Session, User } from '@supabase/supabase-js';
@@ -86,6 +86,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   // Listen for auth state changes
   useEffect(() => {
+    if (!isSupabaseConfigured) {
+      checkGuestMode();
+      return;
+    }
+
     // Check for existing session
     supabase.auth.getSession().then(({ data: { session } }) => {
       if (session) {
@@ -124,8 +129,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     return () => subscription.unsubscribe();
   }, []);
 
+  const notConfiguredError = () => ({
+    error: new Error('Cloud sync is not configured for this build. Continue in Guest mode or set Supabase credentials.'),
+  });
+
   // ── Sign Up ────────────────────────────────────────────────────────────
   const signUp = useCallback(async (email: string, password: string) => {
+    if (!isSupabaseConfigured) return notConfiguredError();
     try {
       const { error } = await supabase.auth.signUp({ email, password });
       if (error) return { error: new Error(error.message) };
@@ -137,6 +147,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   // ── Sign In ────────────────────────────────────────────────────────────
   const signIn = useCallback(async (email: string, password: string) => {
+    if (!isSupabaseConfigured) return notConfiguredError();
     try {
       const { error } = await supabase.auth.signInWithPassword({ email, password });
       if (error) return { error: new Error(error.message) };
@@ -148,7 +159,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   // ── Sign Out ───────────────────────────────────────────────────────────
   const signOut = useCallback(async () => {
-    await supabase.auth.signOut();
+    if (isSupabaseConfigured) {
+      await supabase.auth.signOut();
+    }
     setState(prev => ({
       ...prev,
       mode: 'unauthenticated',
@@ -159,6 +172,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   // ── Reset Password ─────────────────────────────────────────────────────
   const resetPassword = useCallback(async (email: string) => {
+    if (!isSupabaseConfigured) return notConfiguredError();
     try {
       const { error } = await supabase.auth.resetPasswordForEmail(email);
       if (error) return { error: new Error(error.message) };
@@ -201,6 +215,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   // Re-tags every local row from local_user_id to real auth.uid()
   // and enqueues all data fresh into the sync outbox
   const migrateGuestToAccount = useCallback(async (email: string, password: string) => {
+    if (!isSupabaseConfigured) return notConfiguredError();
     try {
       const { error: signUpError } = await supabase.auth.signUp({ email, password });
       if (signUpError) return { error: new Error(signUpError.message) };

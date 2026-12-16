@@ -15,9 +15,11 @@ import {
 } from 'react-native';
 import { useRouter } from 'expo-router';
 import { useSQLiteContext } from 'expo-sqlite';
-import { Ionicons } from '@expo/vector-icons';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import Ionicons from '@expo/vector-icons/Ionicons';
 import * as Haptics from 'expo-haptics';
 import { bulkInsertPeriodTimings } from '@/lib/database/queries';
+import { validatePeriodTimings } from '@/utils/dateHelpers';
 import { Colors } from '@/theme/colors';
 import { Typography } from '@/theme/typography';
 import { Spacing, BorderRadius } from '@/theme/spacing';
@@ -38,6 +40,7 @@ const DEFAULT_TIMINGS: PeriodEntry[] = [
 export default function PeriodsScreen() {
   const router = useRouter();
   const db = useSQLiteContext();
+  const insets = useSafeAreaInsets();
   const [periods, setPeriods] = useState<PeriodEntry[]>(DEFAULT_TIMINGS);
 
   const handleAddPeriod = () => {
@@ -67,12 +70,10 @@ export default function PeriodsScreen() {
   };
 
   const handleContinue = async () => {
-    // Validate
-    for (const p of periods) {
-      if (!p.start_time || !p.end_time) {
-        Alert.alert('Incomplete', `Please fill in all times for Period ${p.period_num}.`);
-        return;
-      }
+    const validation = validatePeriodTimings(periods);
+    if (!validation.valid) {
+      Alert.alert('Invalid Period Timing', validation.error || 'Please check period times.');
+      return;
     }
 
     await bulkInsertPeriodTimings(db, periods);
@@ -80,7 +81,7 @@ export default function PeriodsScreen() {
   };
 
   return (
-    <View style={styles.container}>
+    <View style={[styles.container, { paddingTop: Math.max(insets.top, 40) + Spacing.lg }]}>
       <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
         <Text style={styles.stepLabel}>STEP 3 OF 4</Text>
         <Text style={styles.title}>Period Timings</Text>
@@ -132,7 +133,7 @@ export default function PeriodsScreen() {
         </TouchableOpacity>
       </ScrollView>
 
-      <View style={styles.footer}>
+      <View style={[styles.footer, { paddingBottom: Math.max(insets.bottom, Spacing['2xl']) + Spacing.base }]}>
         <TouchableOpacity style={styles.backButton} onPress={() => router.back()}>
           <Ionicons name="arrow-back" size={20} color={Colors.dark.textSecondary} />
           <Text style={styles.backText}>Back</Text>

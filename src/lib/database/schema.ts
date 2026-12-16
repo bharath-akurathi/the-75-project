@@ -1,8 +1,11 @@
 /**
- * The 75 Project — Local SQLite Schema
+ * The 75 Project — Local SQLite Schema (v3 Unified)
  *
- * Mirrors the Supabase schema identically to ensure that outbox re-keying
- * (guest to signed-in) is just a column update, not a restructure.
+ * Mirrors the Supabase schema while adding local-first extensions:
+ * - Period timings (`period_timings`)
+ * - Versioned schedule columns (`end_period_num`, `effective_from`, `effective_to`, `needs_resolution`)
+ * - Multi-day calendar end dates (`academic_calendar.end_date`)
+ * - Dated manual adjustments (`manual_adjustments`) and legacy subject offsets
  */
 
 export const INITIALIZE_DB_SQL = `
@@ -62,6 +65,8 @@ export const INITIALIZE_DB_SQL = `
       is_lab INTEGER NOT NULL DEFAULT 0,
       is_optional INTEGER NOT NULL DEFAULT 0,
       min_attendance_override REAL,
+      manual_held_offset INTEGER NOT NULL DEFAULT 0,
+      manual_attended_offset INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
   );
@@ -73,6 +78,7 @@ export const INITIALIZE_DB_SQL = `
       semester_id TEXT NOT NULL REFERENCES semesters(id) ON DELETE CASCADE,
       day_or_day_order TEXT NOT NULL,
       period INTEGER NOT NULL,
+      end_period_num INTEGER,
       start_time TEXT,
       end_time TEXT,
       subject_id TEXT NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
@@ -80,9 +86,16 @@ export const INITIALIZE_DB_SQL = `
       is_lab INTEGER NOT NULL DEFAULT 0,
       batch TEXT,
       period_span INTEGER NOT NULL DEFAULT 1,
+      effective_from TEXT,
+      effective_to TEXT,
+      needs_resolution INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
   );
+
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_active_slot
+  ON timetable_slots(student_id, semester_id, day_or_day_order, period)
+  WHERE effective_to IS NULL AND needs_resolution = 0;
 
   -- 6. Daily Overrides
   CREATE TABLE IF NOT EXISTS daily_overrides (
@@ -113,7 +126,7 @@ export const INITIALIZE_DB_SQL = `
       evidence_attachment TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
-      UNIQUE (student_id, date, period)
+      UNIQUE (student_id, date, period, subject_id)
   );
 
   -- 8. Academic Calendar
@@ -122,6 +135,7 @@ export const INITIALIZE_DB_SQL = `
       student_id TEXT NOT NULL REFERENCES students(id) ON DELETE CASCADE,
       semester_id TEXT NOT NULL REFERENCES semesters(id) ON DELETE CASCADE,
       date TEXT NOT NULL,
+      end_date TEXT,
       type TEXT NOT NULL,
       description TEXT,
       created_at TEXT NOT NULL,
@@ -178,9 +192,37 @@ export const INITIALIZE_DB_SQL = `
       updated_at TEXT NOT NULL
   );
 
+  -- 13. Local Period Timings
+  CREATE TABLE IF NOT EXISTS period_timings (
+      id TEXT PRIMARY KEY,
+      student_id TEXT NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+      semester_id TEXT NOT NULL REFERENCES semesters(id) ON DELETE CASCADE,
+      period_num INTEGER NOT NULL,
+      start_time TEXT NOT NULL,
+      end_time TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE (student_id, semester_id, period_num)
+  );
+
+  -- 14. Local Dated Manual Adjustments
+  CREATE TABLE IF NOT EXISTS manual_adjustments (
+      id TEXT PRIMARY KEY,
+      student_id TEXT NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+      semester_id TEXT NOT NULL REFERENCES semesters(id) ON DELETE CASCADE,
+      subject_id TEXT NOT NULL REFERENCES subjects(id) ON DELETE CASCADE,
+      date TEXT NOT NULL,
+      held_delta INTEGER NOT NULL,
+      attended_delta INTEGER NOT NULL,
+      action_type TEXT NOT NULL,
+      note TEXT,
+      created_at TEXT NOT NULL
+  );
+
   -- Indexes
   CREATE INDEX IF NOT EXISTS idx_attendance_date ON attendance_records(date);
   CREATE INDEX IF NOT EXISTS idx_pending_sync_status ON pending_sync(sync_status);
+  CREATE INDEX IF NOT EXISTS idx_manual_adjustments_subject ON manual_adjustments(subject_id, date);
 `;
 
 export const SEED_PROFILES_SQL = `

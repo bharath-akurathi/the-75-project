@@ -4,7 +4,7 @@
 
 import React from 'react';
 import { Tabs } from 'expo-router';
-import { Ionicons } from '@expo/vector-icons';
+import Ionicons from '@expo/vector-icons/Ionicons';
 import { Colors } from '@/theme/colors';
 import { Typography } from '@/theme/typography';
 

@@ -1,62 +1,63 @@
 import * as SQLite from 'expo-sqlite';
-import { INITIALIZE_DB_SQL, SEED_PROFILES_SQL } from './schema';
+import { migrateDatabase } from './migrations';
 
 /**
- * The 75 Project — Database Provider
- * Local SQLite instance used for all reads/writes.
+ * The 75 Project — Unified Database Provider
+ * Uses the exact same database file ('the75.db') as SQLiteProvider in _layout.tsx.
  */
 
 let dbInstance: SQLite.SQLiteDatabase | null = null;
+let initPromise: Promise<SQLite.SQLiteDatabase> | null = null;
 
 export async function getDB(): Promise<SQLite.SQLiteDatabase> {
   if (dbInstance) return dbInstance;
-  
-  dbInstance = await SQLite.openDatabaseAsync('the75project.db');
-  
-  // Initialize schema
-  await dbInstance.execAsync(INITIALIZE_DB_SQL);
-  await dbInstance.execAsync(SEED_PROFILES_SQL);
-
-  return dbInstance;
+  if (!initPromise) {
+    initPromise = (async () => {
+      const opened = await SQLite.openDatabaseAsync('the75.db');
+      await migrateDatabase(opened);
+      dbInstance = opened;
+      return opened;
+    })().finally(() => {
+      initPromise = null;
+    });
+  }
+  return initPromise;
 }
 
 /**
- * Execute an atomic transaction (FR-12.1).
- * Crucial for the dual-write pattern: update real table + append to outbox.
+ * Execute an atomic transaction.
  */
 export async function withTransaction<T>(
   work: (db: SQLite.SQLiteDatabase) => Promise<T>
 ): Promise<T> {
   const db = await getDB();
-  try {
-    await db.execAsync('BEGIN TRANSACTION;');
-    const result = await work(db);
-    await db.execAsync('COMMIT;');
-    return result;
-  } catch (error) {
-    await db.execAsync('ROLLBACK;');
-    throw error;
-  }
+  let result: T;
+  await db.withTransactionAsync(async () => {
+    result = await work(db);
+  });
+  return result!;
 }
 
 /**
- * Clears all user data. Used during testing or guest mode clear.
+ * Clears all local user data atomically.
  */
 export async function clearDatabase(): Promise<void> {
   const db = await getDB();
-  await db.execAsync(`
-    PRAGMA foreign_keys = OFF;
-    DELETE FROM students;
-    DELETE FROM semesters;
-    DELETE FROM subjects;
-    DELETE FROM timetable_slots;
-    DELETE FROM daily_overrides;
-    DELETE FROM attendance_records;
-    DELETE FROM academic_calendar;
-    DELETE FROM class_groups;
-    DELETE FROM class_group_members;
-    DELETE FROM crowd_reports;
-    DELETE FROM pending_sync;
-    PRAGMA foreign_keys = ON;
-  `);
+  await db.withTransactionAsync(async () => {
+    await db.execAsync(`
+      DELETE FROM pending_sync;
+      DELETE FROM crowd_reports;
+      DELETE FROM class_group_members;
+      DELETE FROM class_groups;
+      DELETE FROM manual_adjustments;
+      DELETE FROM attendance_records;
+      DELETE FROM daily_overrides;
+      DELETE FROM timetable_slots;
+      DELETE FROM period_timings;
+      DELETE FROM academic_calendar;
+      DELETE FROM subjects;
+      DELETE FROM semesters;
+      DELETE FROM students;
+    `);
+  });
 }

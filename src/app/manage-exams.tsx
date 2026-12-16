@@ -11,7 +11,8 @@ import {
 } from 'react-native';
 import { useSQLiteContext } from 'expo-sqlite';
 import { useRouter, useFocusEffect } from 'expo-router';
-import { Ionicons } from '@expo/vector-icons';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import Ionicons from '@expo/vector-icons/Ionicons';
 import * as Haptics from 'expo-haptics';
 import DateTimePicker from '@react-native-community/datetimepicker';
 import { Colors } from '@/theme/colors';
@@ -23,6 +24,7 @@ import { formatDate, parseDate, formatDateDisplay } from '@/utils/dateHelpers';
 export default function ManageExamsScreen() {
   const router = useRouter();
   const db = useSQLiteContext();
+  const insets = useSafeAreaInsets();
   const [exams, setExams] = useState<ExamPeriod[]>([]);
   
   const [name, setName] = useState('');
@@ -45,11 +47,13 @@ export default function ManageExamsScreen() {
 
   const handleAdd = async () => {
     if (!name.trim()) return;
-    if (startDate > endDate) {
+    const startStr = formatDate(startDate);
+    const endStr = formatDate(endDate);
+    if (startStr > endStr) {
       Alert.alert('Invalid Dates', 'Start date must be before or equal to the end date.');
       return;
     }
-    await addExamPeriod(db, name.trim(), formatDate(startDate), formatDate(endDate));
+    await addExamPeriod(db, name.trim(), startStr, endStr);
     setName('');
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     await loadExams();
@@ -64,7 +68,7 @@ export default function ManageExamsScreen() {
   return (
     <View style={styles.container}>
       {/* Header */}
-      <View style={styles.header}>
+      <View style={[styles.header, { paddingTop: Math.max(insets.top, 20) + Spacing.sm }]}>
         <TouchableOpacity onPress={() => router.back()} style={styles.backButton}>
           <Ionicons name="arrow-back" size={24} color={Colors.dark.text} />
         </TouchableOpacity>
@@ -109,6 +113,9 @@ export default function ManageExamsScreen() {
                   if (Platform.OS === 'android') setShowStartPicker(false);
                   if (d) setStartDate(d);
                 }}
+                onDismiss={() => {
+                  if (Platform.OS === 'android') setShowStartPicker(false);
+                }}
               />
             </View>
           )}
@@ -124,6 +131,9 @@ export default function ManageExamsScreen() {
                 onValueChange={(_e, d) => {
                   if (Platform.OS === 'android') setShowEndPicker(false);
                   if (d) setEndDate(d);
+                }}
+                onDismiss={() => {
+                  if (Platform.OS === 'android') setShowEndPicker(false);
                 }}
               />
             </View>

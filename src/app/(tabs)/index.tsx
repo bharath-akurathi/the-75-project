@@ -1,9 +1,10 @@
 /**
- * The 75 Project — Today Dashboard
- * Daily attendance marking with date selector for past dates
+ * The 75 Project — Today Dashboard (v3)
+ * Daily attendance marking with race-safe date switching, semester window enforcement,
+ * 3s undo toast, retroactive catch-up prompt, and extra class recording.
  */
 
-import React, { useState, useCallback, useEffect } from 'react';
+import React, { useState, useCallback, useRef } from 'react';
 import {
   View,
   Text,
@@ -12,28 +13,63 @@ import {
   StyleSheet,
   RefreshControl,
   Alert,
+  Modal,
+  TextInput,
 } from 'react-native';
 import { useSQLiteContext } from 'expo-sqlite';
 import { useFocusEffect } from 'expo-router';
-import { Ionicons } from '@expo/vector-icons';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import Ionicons from '@expo/vector-icons/Ionicons';
 import * as Haptics from 'expo-haptics';
-import { getSlotsForDay, getExceptionsForDate, setException, removeException, getPreferences, getExamPeriods, getUnmarkedDays, getAllSubjects, getActiveStudentId, getActiveSemesterId } from '@/lib/database/queries';
+import Animated, { FadeInUp, Layout } from 'react-native-reanimated';
+import { LinearGradient } from 'expo-linear-gradient';
+import {
+  getSlotsForDay,
+  getExceptionsForDate,
+  setException,
+  getPreferences,
+  getExamPeriods,
+  getUnmarkedDays,
+  getAllSubjects,
+  getActiveStudentId,
+  getActiveSemesterId,
+  deleteExtraClassOverride,
+  doPeriodRangesOverlap,
+} from '@/lib/database/queries';
 import { addExtraClass } from '@/lib/database/mutations';
-import type { TimetableSlotWithSubject, DailyException, UserPreferences, ExamPeriod, Subject } from '@/lib/database/queries';
+import type {
+  TimetableSlotWithSubject,
+  DailyException,
+  UserPreferences,
+  ExamPeriod,
+  Subject,
+} from '@/lib/database/queries';
 import { PeriodCard, PeriodStatus } from '@/components/PeriodCard';
 import { EmptyState } from '@/components/EmptyState';
 import { Logo } from '@/components/Logo';
-import { getDayOfWeek, formatDate, formatDateDisplay, getDatesFromStart, isToday, parseDate } from '@/utils/dateHelpers';
+import {
+  getDayOfWeek,
+  formatDate,
+  formatDateDisplay,
+  getDatesFromStart,
+  getEffectiveEndDateStr,
+  isToday,
+  parseDate,
+} from '@/utils/dateHelpers';
 import { Colors } from '@/theme/colors';
 import { Typography } from '@/theme/typography';
 import { Spacing, BorderRadius } from '@/theme/spacing';
-import { Modal, TextInput } from 'react-native';
-import Animated, { FadeInUp, Layout } from 'react-native-reanimated';
-import { LinearGradient } from 'expo-linear-gradient';
 
 export default function TodayScreen() {
   const db = useSQLiteContext();
+  const insets = useSafeAreaInsets();
+  const dateScrollerRef = useRef<ScrollView>(null);
+  const didInitialScrollRef = useRef(false);
+  const requestSeqRef = useRef(0);
+  const retrospectiveCheckDoneRef = useRef(false);
+
   const [selectedDate, setSelectedDate] = useState(new Date());
+  const [loadedDateStr, setLoadedDateStr] = useState(() => formatDate(new Date()));
   const [slots, setSlots] = useState<TimetableSlotWithSubject[]>([]);
   const [exceptions, setExceptions] = useState<DailyException[]>([]);
   const [prefs, setPrefs] = useState<UserPreferences | null>(null);
@@ -41,7 +77,6 @@ export default function TodayScreen() {
   const [refreshing, setRefreshing] = useState(false);
   const [unmarkedDays, setUnmarkedDays] = useState<string[]>([]);
   const [showRetroactiveModal, setShowRetroactiveModal] = useState(false);
-  const [hasCheckedRetroactive, setHasCheckedRetroactive] = useState(false);
 
   // Extra Class Modal State
   const [showExtraClassModal, setShowExtraClassModal] = useState(false);
@@ -53,51 +88,90 @@ export default function TodayScreen() {
   const [undoState, setUndoState] = useState<{
     slot: TimetableSlotWithSubject;
     oldStatus: PeriodStatus;
+    dateStr: string;
     timer: ReturnType<typeof setTimeout>;
   } | null>(null);
 
+  const todayStr = formatDate(new Date());
   const dayOfWeek = getDayOfWeek(selectedDate);
   const dateStr = formatDate(selectedDate);
+  const activeDateRef = useRef(dateStr);
+  activeDateRef.current = dateStr;
+
   const isSunday = dayOfWeek === 'Sunday';
+  const isViewingToday = isToday(selectedDate);
+  const effectiveEndStr = getEffectiveEndDateStr(prefs?.semester_end, todayStr);
+  const dates = getDatesFromStart(
+    prefs?.semester_start || todayStr,
+    prefs?.semester_end,
+    todayStr
+  );
+  const isOutsideWindow = Boolean(
+    prefs &&
+      (!prefs.semester_start ||
+        dateStr < prefs.semester_start ||
+        dateStr > effectiveEndStr)
+  );
+  const isDateSynced = loadedDateStr === dateStr;
+  const isExamMode = examPeriods.some(
+    (ep) => dateStr >= ep.start_date && dateStr <= ep.end_date
+  );
 
-  const isExamMode = examPeriods.some(ep => dateStr >= ep.start_date && dateStr <= ep.end_date);
-
-  // Load subjects for Extra Class modal
   const loadSubjects = useCallback(async () => {
     const s = await getAllSubjects(db);
     setSubjects(s);
-    if (s.length > 0 && !selectedSubjectId) {
-      setSelectedSubjectId(s[0].id);
+    if (s.length > 0) {
+      setSelectedSubjectId((prev) => prev ?? s[0].id);
     }
   }, [db]);
 
   const loadData = useCallback(async () => {
-    const p = await getPreferences(db);
+    const requestId = ++requestSeqRef.current;
+    const targetDateStr = dateStr;
+    const targetDayOfWeek = dayOfWeek;
+    const targetTodayStr = formatDate(new Date());
+
+    const [p, eps] = await Promise.all([getPreferences(db), getExamPeriods(db)]);
+    if (requestSeqRef.current !== requestId) return;
+
     setPrefs(p);
-    
-    const eps = await getExamPeriods(db);
     setExamPeriods(eps);
 
-    const isCurrentExamMode = eps.some(ep => dateStr >= ep.start_date && dateStr <= ep.end_date);
+    const targetEndStr = getEffectiveEndDateStr(p.semester_end, targetTodayStr);
+    const targetOutside =
+      !p.semester_start ||
+      targetDateStr < p.semester_start ||
+      targetDateStr > targetEndStr;
+    const isCurrentExamMode = eps.some(
+      (ep) => targetDateStr >= ep.start_date && targetDateStr <= ep.end_date
+    );
 
-    if (isSunday || isCurrentExamMode) {
+    if (targetOutside || targetDayOfWeek === 'Sunday' || isCurrentExamMode) {
       setSlots([]);
       setExceptions([]);
+      setLoadedDateStr(targetDateStr);
       return;
     }
-    const s = await getSlotsForDay(db, dayOfWeek, dateStr);
-    const e = await getExceptionsForDate(db, dateStr);
+
+    const [s, e] = await Promise.all([
+      getSlotsForDay(db, targetDayOfWeek, targetDateStr),
+      getExceptionsForDate(db, targetDateStr),
+    ]);
+    if (requestSeqRef.current !== requestId) return;
+
     setSlots(s);
     setExceptions(e);
-    if (!hasCheckedRetroactive) {
+    setLoadedDateStr(targetDateStr);
+
+    if (!retrospectiveCheckDoneRef.current) {
+      retrospectiveCheckDoneRef.current = true;
       const unmarked = await getUnmarkedDays(db);
-      if (unmarked.length > 0) {
+      if (unmarked.length > 0 && requestSeqRef.current === requestId) {
         setUnmarkedDays(unmarked);
         setShowRetroactiveModal(true);
       }
-      setHasCheckedRetroactive(true);
     }
-  }, [db, dayOfWeek, dateStr, isSunday, hasCheckedRetroactive]);
+  }, [db, dayOfWeek, dateStr]);
 
   useFocusEffect(
     useCallback(() => {
@@ -108,94 +182,142 @@ export default function TodayScreen() {
 
   const onRefresh = async () => {
     setRefreshing(true);
-    await loadData();
-    setRefreshing(false);
+    try {
+      await loadData();
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const handleJumpToToday = () => {
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+    const target =
+      effectiveEndStr < todayStr ? parseDate(effectiveEndStr) : new Date();
+    setSelectedDate(target);
+    dateScrollerRef.current?.scrollToEnd({ animated: true });
   };
 
   const getStatus = (slot: TimetableSlotWithSubject): PeriodStatus => {
     const exception = exceptions.find(
-      e => e.period_num === slot.period_num && e.subject_id === slot.subject_id
+      (e) => e.period_num === slot.period_num && e.subject_id === slot.subject_id
     );
-    if (exception) return exception.status as PeriodStatus;
-    // Default visually to present if completely unmarked
+    if (exception) return exception.status;
     return 'present';
   };
 
-  const handleStatusChange = async (slot: TimetableSlotWithSubject, newStatus: PeriodStatus) => {
+  const handleStatusChange = async (
+    slot: TimetableSlotWithSubject,
+    newStatus: PeriodStatus
+  ) => {
+    if (!isDateSynced || isOutsideWindow) return;
+    const writeDate = loadedDateStr;
+    const writeSeq = requestSeqRef.current;
     const oldStatus = getStatus(slot);
-    
-    await setException(db, dateStr, slot.period_num, slot.subject_id, newStatus as any);
-    await loadData();
-    
-    // Setup undo toast
+
+    await setException(db, writeDate, slot.period_num, slot.subject_id, newStatus, {
+      recordExplicitPresent: newStatus === 'present',
+    });
+
     if (undoState?.timer) clearTimeout(undoState.timer);
     const timer = setTimeout(() => {
       setUndoState(null);
     }, 3000);
-    setUndoState({ slot, oldStatus, timer });
+    setUndoState({ slot, oldStatus, dateStr: writeDate, timer });
+
+    if (activeDateRef.current !== writeDate || requestSeqRef.current !== writeSeq) {
+      return;
+    }
+    await loadData();
   };
 
   const handleUndo = async () => {
     if (!undoState) return;
     clearTimeout(undoState.timer);
-    
-    await setException(db, dateStr, undoState.slot.period_num, undoState.slot.subject_id, undoState.oldStatus as any);
+    const { slot, oldStatus, dateStr: targetDate } = undoState;
     setUndoState(null);
-    await loadData();
+
+    await setException(db, targetDate, slot.period_num, slot.subject_id, oldStatus, {
+      recordExplicitPresent: oldStatus === 'present',
+    });
+    if (activeDateRef.current === targetDate) {
+      await loadData();
+    }
   };
 
   const handleDelete = async (slot: TimetableSlotWithSubject) => {
-    // Mark as cancelled
-    await setException(db, dateStr, slot.period_num, slot.subject_id, 'cancelled');
+    if (!isDateSynced || isOutsideWindow) return;
+    const writeDate = loadedDateStr;
+    const writeSeq = requestSeqRef.current;
+
+    if (slot.is_extra) {
+      await deleteExtraClassOverride(db, slot.id);
+    } else {
+      await setException(db, writeDate, slot.period_num, slot.subject_id, 'cancelled');
+    }
+
+    if (activeDateRef.current !== writeDate || requestSeqRef.current !== writeSeq) {
+      return;
+    }
     await loadData();
   };
 
   const handleAddExtraClass = async () => {
-    if (!selectedSubjectId || !extraPeriod) return;
-    
-    await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-    
+    const trimmedPeriod = extraPeriod.trim();
+    const trimmedSpan = extraSpan.trim() || '1';
+    if (!selectedSubjectId || !trimmedPeriod) return;
+
+    if (!/^\d+$/.test(trimmedPeriod)) {
+      Alert.alert('Invalid Period', 'Please enter a valid whole period number (1-10).');
+      return;
+    }
+    const period = Number(trimmedPeriod);
+    if (!Number.isInteger(period) || period < 1 || period > 10) {
+      Alert.alert('Invalid Period', 'Please enter a valid period number (1-10).');
+      return;
+    }
+
+    if (!/^\d+$/.test(trimmedSpan)) {
+      Alert.alert('Invalid Span', 'Please enter a valid span (1-4 periods).');
+      return;
+    }
+    const span = Number(trimmedSpan);
+    if (!Number.isInteger(span) || span < 1 || span > 4) {
+      Alert.alert('Invalid Span', 'Please enter a valid span (1-4 periods).');
+      return;
+    }
+
     try {
       const studentId = await getActiveStudentId(db);
-      const semesterId = await getActiveSemesterId(db, studentId!);
+      const semesterId = studentId ? await getActiveSemesterId(db, studentId) : null;
       if (!studentId || !semesterId) return;
-      
-      const period = parseInt(extraPeriod, 10);
-      const span = parseInt(extraSpan, 10) || 1;
-      
-      if (isNaN(period) || period < 1 || period > 10) {
-        Alert.alert('Invalid Period', 'Please enter a valid period number (1-10).');
-        return;
-      }
-      
-      if (isNaN(span) || span < 1 || span > 4) {
-        Alert.alert('Invalid Span', 'Please enter a valid span (1-4 periods).');
-        return;
-      }
-      
-      // Check for existing class at this slot
-      const existingSlots = slots.filter(s => s.period_num === period);
+
+      const endP = span > 1 ? period + span - 1 : null;
+      const existingOverlaps = slots.filter((s) =>
+        doPeriodRangesOverlap(period, endP, s.period_num, s.end_period_num)
+      );
+
       const performInsert = async () => {
         await addExtraClass(studentId, semesterId, dateStr, selectedSubjectId, period, span);
         await Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
         setShowExtraClassModal(false);
-        await loadData();
         setExtraPeriod('1');
         setExtraSpan('1');
+        await loadData();
       };
 
-      if (existingSlots.length > 0) {
-        const subjectName = subjects.find(s => s.id === selectedSubjectId)?.name || 'Unknown';
+      if (existingOverlaps.length > 0) {
+        const subjectName =
+          subjects.find((s) => s.id === selectedSubjectId)?.name || 'Unknown';
         Alert.alert(
           'Slot Conflict',
-          `Period ${period} already has ${existingSlots[0].subject_name}. Add extra class for ${subjectName} anyway?`,
+          `Period ${period} overlaps with ${existingOverlaps[0].subject_name}. Add extra class for ${subjectName} anyway?`,
           [
             { text: 'Cancel', style: 'cancel' },
             {
               text: 'Add Anyway',
               style: 'destructive',
-              onPress: performInsert
-            }
+              onPress: performInsert,
+            },
           ]
         );
         return;
@@ -208,40 +330,58 @@ export default function TodayScreen() {
     }
   };
 
-  // Stats
+  // Compute day badge stats strictly from visible eligible slots
   const totalClasses = slots.length;
-  const absentCount = exceptions.filter(e => e.status === 'absent').length;
-  const cancelledCount = exceptions.filter(e => e.status === 'cancelled').length;
-  const presentCount = totalClasses - absentCount - cancelledCount;
+  let presentCount = 0;
+  let absentCount = 0;
+  for (const slot of slots) {
+    const st = getStatus(slot);
+    if (st === 'present') presentCount++;
+    else if (st === 'absent') absentCount++;
+  }
 
   return (
     <View style={styles.container}>
-      {/* Header */}
       <LinearGradient
         colors={[Colors.dark.bgElevated, 'transparent']}
-        style={styles.header}
+        style={[styles.header, { paddingTop: Math.max(insets.top, 20) + Spacing.sm }]}
       >
         <View style={styles.headerTop}>
-          <Logo size={32} />
-          <Text style={styles.headerTitle}>The 75 Project</Text>
+          <View style={styles.headerBrand}>
+            <Logo size={32} />
+            <Text style={styles.headerTitle}>The 75 Project</Text>
+          </View>
+          {!isViewingToday && (
+            <TouchableOpacity style={styles.todayChip} onPress={handleJumpToToday}>
+              <Ionicons name="today-outline" size={14} color={Colors.amber} />
+              <Text style={styles.todayChipText}>Today</Text>
+            </TouchableOpacity>
+          )}
         </View>
 
-        {/* Date Selector */}
         <ScrollView
+          ref={dateScrollerRef}
           horizontal
           showsHorizontalScrollIndicator={false}
           style={styles.dateScroller}
           contentContainerStyle={styles.dateScrollerContent}
+          onContentSizeChange={() => {
+            if (!didInitialScrollRef.current && dates.length > 0) {
+              didInitialScrollRef.current = true;
+              dateScrollerRef.current?.scrollToEnd({ animated: false });
+            }
+          }}
         >
-          {getDatesFromStart(prefs?.semester_start || formatDate(new Date())).map((date, index) => {
-            const isSelected = formatDate(date) === formatDate(selectedDate);
+          {dates.map((date) => {
+            const chipDateStr = formatDate(date);
+            const isSelected = chipDateStr === dateStr;
             const isTodayDate = isToday(date);
             const dayStr = getDayOfWeek(date);
             const isSun = dayStr === 'Sunday';
 
             return (
               <TouchableOpacity
-                key={index}
+                key={chipDateStr}
                 style={[
                   styles.dateChip,
                   isSelected && styles.dateChipSelected,
@@ -252,37 +392,36 @@ export default function TodayScreen() {
                   setSelectedDate(date);
                 }}
               >
-                <Text style={[
-                  styles.dateChipDay,
-                  isSelected && styles.dateChipDaySelected,
-                ]}>
+                <Text style={[styles.dateChipDay, isSelected && styles.dateChipDaySelected]}>
                   {dayStr.slice(0, 3)}
                 </Text>
-                <Text style={[
-                  styles.dateChipNum,
-                  isSelected && styles.dateChipNumSelected,
-                ]}>
+                <Text style={[styles.dateChipNum, isSelected && styles.dateChipNumSelected]}>
                   {date.getDate()}
                 </Text>
-                {isTodayDate && <View style={[styles.todayDot, isSelected && styles.todayDotSelected]} />}
+                {isTodayDate && (
+                  <View style={[styles.todayDot, isSelected && styles.todayDotSelected]} />
+                )}
               </TouchableOpacity>
             );
           })}
         </ScrollView>
 
-        {/* Day Header */}
         <View style={styles.dayHeader}>
           <Text style={styles.dayTitle}>
             {isToday(selectedDate) ? 'Today' : formatDateDisplay(selectedDate)}
           </Text>
-          {!isSunday && totalClasses > 0 && (
+          {!isSunday && !isOutsideWindow && totalClasses > 0 && (
             <View style={styles.statsChips}>
               <View style={[styles.statChip, { backgroundColor: Colors.successBg }]}>
-                <Text style={[styles.statChipText, { color: Colors.success }]}>{presentCount} present</Text>
+                <Text style={[styles.statChipText, { color: Colors.success }]}>
+                  {presentCount} present
+                </Text>
               </View>
               {absentCount > 0 && (
                 <View style={[styles.statChip, { backgroundColor: Colors.dangerBg }]}>
-                  <Text style={[styles.statChipText, { color: Colors.danger }]}>{absentCount} absent</Text>
+                  <Text style={[styles.statChipText, { color: Colors.danger }]}>
+                    {absentCount} absent
+                  </Text>
                 </View>
               )}
             </View>
@@ -290,16 +429,26 @@ export default function TodayScreen() {
         </View>
       </LinearGradient>
 
-      {/* Period Cards */}
       <ScrollView
         style={styles.cardsList}
-        contentContainerStyle={styles.cardsListContent}
+        contentContainerStyle={[
+          styles.cardsListContent,
+          { paddingBottom: Spacing['4xl'] + insets.bottom + 48 },
+        ]}
         showsVerticalScrollIndicator={false}
         refreshControl={
           <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={Colors.rose} />
         }
       >
-        {isExamMode ? (
+        {isOutsideWindow ? (
+          <View style={styles.emptyContainer}>
+            <EmptyState
+              icon="calendar-outline"
+              title="Outside Semester Window"
+              subtitle="Selected date is outside the configured semester range."
+            />
+          </View>
+        ) : isExamMode ? (
           <View style={styles.emptyContainer}>
             <EmptyState
               icon="alert-circle-outline"
@@ -327,16 +476,19 @@ export default function TodayScreen() {
           slots.map((slot, index) => (
             <Animated.View
               key={`${slot.id}-${slot.period_num}`}
-              entering={FadeInUp.delay(index * 100).springify()}
+              entering={FadeInUp.delay(index * 60).springify()}
               layout={Layout.springify()}
             >
               <PeriodCard
                 periodNum={slot.period_num}
+                endPeriodNum={slot.end_period_num}
                 subjectName={slot.subject_name}
                 subjectType={slot.subject_type}
                 startTime={slot.start_time}
                 endTime={slot.end_time}
                 status={getStatus(slot)}
+                isExtra={slot.is_extra}
+                disabled={!isDateSynced || isOutsideWindow}
                 onStatusChange={(status) => handleStatusChange(slot, status)}
                 onDelete={() => handleDelete(slot)}
               />
@@ -345,7 +497,6 @@ export default function TodayScreen() {
         )}
       </ScrollView>
 
-      {/* Undo Toast */}
       {undoState && (
         <View style={styles.undoToast}>
           <Text style={styles.undoToastText}>
@@ -357,7 +508,7 @@ export default function TodayScreen() {
         </View>
       )}
 
-      {/* Retroactive Modal (FR-3.7) */}
+      {/* Retroactive Catch-up Modal */}
       <Modal
         visible={showRetroactiveModal}
         transparent
@@ -371,12 +522,11 @@ export default function TodayScreen() {
             </View>
             <Text style={styles.modalTitle}>Catch Up Needed!</Text>
             <Text style={styles.modalSubtitle}>
-              You have {unmarkedDays.length} day(s) with unmarked attendance. 
-              Review them now to keep your 75% prediction accurate!
+              You have {unmarkedDays.length} day(s) with unmarked attendance. Review them now to keep your tracking accurate!
             </Text>
 
             <View style={styles.unmarkedList}>
-              {unmarkedDays.slice(0, 3).map(d => (
+              {unmarkedDays.slice(0, 3).map((d) => (
                 <View key={d} style={styles.unmarkedItem}>
                   <Ionicons name="alert-circle" size={16} color={Colors.amber} />
                   <Text style={styles.unmarkedItemText}>{formatDateDisplay(parseDate(d))}</Text>
@@ -387,17 +537,19 @@ export default function TodayScreen() {
               )}
             </View>
 
-            <TouchableOpacity 
+            <TouchableOpacity
               style={styles.modalPrimaryBtn}
               onPress={() => {
                 setShowRetroactiveModal(false);
-                setSelectedDate(parseDate(unmarkedDays[0]));
+                if (unmarkedDays.length > 0) {
+                  setSelectedDate(parseDate(unmarkedDays[0]));
+                }
               }}
             >
               <Text style={styles.modalPrimaryBtnText}>Review Now</Text>
             </TouchableOpacity>
 
-            <TouchableOpacity 
+            <TouchableOpacity
               style={styles.modalSecondaryBtn}
               onPress={() => setShowRetroactiveModal(false)}
             >
@@ -407,16 +559,17 @@ export default function TodayScreen() {
         </View>
       </Modal>
 
-      {/* Extra Class FAB */}
-      <TouchableOpacity 
-        style={styles.fab}
-        onPress={() => {
-          Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-          setShowExtraClassModal(true);
-        }}
-      >
-        <Ionicons name="add" size={28} color="#fff" />
-      </TouchableOpacity>
+      {!isOutsideWindow && !isExamMode && subjects.length > 0 && (
+        <TouchableOpacity
+          style={[styles.fab, { bottom: Math.max(insets.bottom, Spacing.lg) + Spacing.lg }]}
+          onPress={() => {
+            Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+            setShowExtraClassModal(true);
+          }}
+        >
+          <Ionicons name="add" size={28} color="#fff" />
+        </TouchableOpacity>
+      )}
 
       {/* Extra Class Modal */}
       <Modal
@@ -435,26 +588,27 @@ export default function TodayScreen() {
               Record an extra class for {formatDateDisplay(selectedDate)}
             </Text>
 
-            {/* Subject Selection */}
             <View style={styles.extraClassField}>
               <Text style={styles.extraClassLabel}>Subject</Text>
               <ScrollView style={styles.subjectList} horizontal showsHorizontalScrollIndicator={false}>
-                {subjects.map(subject => (
+                {subjects.map((subject) => (
                   <TouchableOpacity
                     key={subject.id}
                     style={[
                       styles.subjectChip,
-                      selectedSubjectId === subject.id && styles.subjectChipSelected
+                      selectedSubjectId === subject.id && styles.subjectChipSelected,
                     ]}
                     onPress={() => {
-      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-      setSelectedSubjectId(subject.id);
-    }}
+                      Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                      setSelectedSubjectId(subject.id);
+                    }}
                   >
-                    <Text style={[
-                      styles.subjectChipText,
-                      selectedSubjectId === subject.id && styles.subjectChipTextSelected
-                    ]}>
+                    <Text
+                      style={[
+                        styles.subjectChipText,
+                        selectedSubjectId === subject.id && styles.subjectChipTextSelected,
+                      ]}
+                    >
                       {subject.name}
                     </Text>
                   </TouchableOpacity>
@@ -462,7 +616,6 @@ export default function TodayScreen() {
               </ScrollView>
             </View>
 
-            {/* Period Number */}
             <View style={styles.extraClassField}>
               <Text style={styles.extraClassLabel}>Period Number</Text>
               <TextInput
@@ -476,7 +629,6 @@ export default function TodayScreen() {
               />
             </View>
 
-            {/* Period Span */}
             <View style={styles.extraClassField}>
               <Text style={styles.extraClassLabel}>Period Span (1-4)</Text>
               <TextInput
@@ -490,7 +642,7 @@ export default function TodayScreen() {
               />
             </View>
 
-            <TouchableOpacity 
+            <TouchableOpacity
               style={styles.modalPrimaryBtn}
               onPress={handleAddExtraClass}
               disabled={!selectedSubjectId}
@@ -498,7 +650,7 @@ export default function TodayScreen() {
               <Text style={styles.modalPrimaryBtnText}>Add Class</Text>
             </TouchableOpacity>
 
-            <TouchableOpacity 
+            <TouchableOpacity
               style={styles.modalSecondaryBtn}
               onPress={() => setShowExtraClassModal(false)}
             >
@@ -522,7 +674,6 @@ const styles = StyleSheet.create({
     paddingVertical: Spacing['4xl'],
   },
   header: {
-    paddingTop: 60,
     paddingBottom: Spacing.base,
     backgroundColor: Colors.dark.bgElevated,
     borderBottomWidth: 1,
@@ -531,14 +682,35 @@ const styles = StyleSheet.create({
   headerTop: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: Spacing.md,
+    justifyContent: 'space-between',
     paddingHorizontal: Spacing.xl,
     marginBottom: Spacing.base,
+  },
+  headerBrand: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.md,
   },
   headerTitle: {
     fontSize: Typography.size.lg,
     fontWeight: Typography.weight.bold,
     color: Colors.dark.text,
+  },
+  todayChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingVertical: 5,
+    paddingHorizontal: Spacing.md,
+    borderRadius: BorderRadius.full,
+    backgroundColor: 'rgba(245, 158, 11, 0.14)',
+    borderWidth: 1,
+    borderColor: Colors.amber,
+  },
+  todayChipText: {
+    fontSize: Typography.size.xs,
+    fontWeight: Typography.weight.semibold,
+    color: Colors.amber,
   },
   dateScroller: {
     marginBottom: Spacing.base,

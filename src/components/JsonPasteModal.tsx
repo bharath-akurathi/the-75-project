@@ -1,6 +1,6 @@
 /**
  * The 75 Project — JSON Paste Modal
- * Modal for pasting LLM-generated timetable JSON
+ * Modal for pasting LLM-generated timetable JSON with per-session lab prompt
  */
 
 import React, { useState } from 'react';
@@ -13,9 +13,11 @@ import {
   StyleSheet,
   ScrollView,
   Alert,
+  Platform,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Clipboard from 'expo-clipboard';
-import { Ionicons } from '@expo/vector-icons';
+import Ionicons from '@expo/vector-icons/Ionicons';
 import { Colors } from '@/theme/colors';
 import { Typography } from '@/theme/typography';
 import { Spacing, BorderRadius } from '@/theme/spacing';
@@ -28,6 +30,7 @@ Return ONLY valid JSON, no markdown, no commentary, in this schema:
     {
       "day": "Monday",
       "period_number": 1,
+      "end_period_number": null,
       "subject_raw": "exactly as written on the timetable",
       "is_lab": false
     }
@@ -37,7 +40,7 @@ Return ONLY valid JSON, no markdown, no commentary, in this schema:
 Rules:
 - If a cell is empty, contains "...", "---", or indicates no class, set subject_raw to "---" (it will be skipped automatically).
 - Set "is_lab" to true if the subject is a lab/practical session.
-- Labs that span multiple periods: create ONE slot and set is_lab to true (the app handles the 3-hour duration automatically).
+- Attendance is tracked per session (1 lab session = 1 class). If a lab spans multiple consecutive periods (e.g. periods 2 to 3), create ONE slot with "period_number": 2, "end_period_number": 3, and "is_lab": true (leave "end_period_number" null for single-period classes).
 - Never invent a subject or period that isn't visible in the source.`;
 
 interface JsonPasteModalProps {
@@ -47,6 +50,7 @@ interface JsonPasteModalProps {
 }
 
 export function JsonPasteModal({ visible, onClose, onImport }: JsonPasteModalProps) {
+  const insets = useSafeAreaInsets();
   const [jsonText, setJsonText] = useState('');
   const [promptCopied, setPromptCopied] = useState(false);
 
@@ -67,7 +71,12 @@ export function JsonPasteModal({ visible, onClose, onImport }: JsonPasteModalPro
   return (
     <Modal visible={visible} animationType="slide" presentationStyle="pageSheet">
       <View style={styles.container}>
-        <View style={styles.header}>
+        <View
+          style={[
+            styles.header,
+            Platform.OS !== 'ios' && { paddingTop: Math.max(insets.top, Spacing['2xl']) },
+          ]}
+        >
           <Text style={styles.title}>Import Timetable</Text>
           <TouchableOpacity onPress={onClose} style={styles.closeButton}>
             <Ionicons name="close" size={24} color={Colors.dark.text} />
@@ -75,7 +84,6 @@ export function JsonPasteModal({ visible, onClose, onImport }: JsonPasteModalPro
         </View>
 
         <ScrollView style={styles.content} showsVerticalScrollIndicator={false}>
-          {/* Step 1: Copy prompt */}
           <View style={styles.stepContainer}>
             <View style={styles.stepHeader}>
               <View style={styles.stepBadge}>
@@ -105,7 +113,6 @@ export function JsonPasteModal({ visible, onClose, onImport }: JsonPasteModalPro
             </TouchableOpacity>
           </View>
 
-          {/* Step 2: Paste JSON */}
           <View style={styles.stepContainer}>
             <View style={styles.stepHeader}>
               <View style={styles.stepBadge}>
@@ -131,8 +138,12 @@ export function JsonPasteModal({ visible, onClose, onImport }: JsonPasteModalPro
           </View>
         </ScrollView>
 
-        {/* Import Button */}
-        <View style={styles.footer}>
+        <View
+          style={[
+            styles.footer,
+            { paddingBottom: Math.max(insets.bottom, Spacing.xl) + Spacing.base },
+          ]}
+        >
           <TouchableOpacity
             style={[styles.importButton, !jsonText.trim() && styles.importButtonDisabled]}
             onPress={handleImport}

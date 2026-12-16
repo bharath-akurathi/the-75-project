@@ -1,21 +1,30 @@
 /**
  * The 75 Project — Attendance Ring Component
- * Circular progress indicator for attendance percentage
+ * Smooth animated SVG circular progress indicator with 75% threshold marker
  */
 
 import React, { useEffect } from 'react';
 import { View, Text, StyleSheet } from 'react-native';
 import Animated, {
-  useSharedValue,
-  useAnimatedProps,
-  withTiming,
   Easing,
+  useAnimatedProps,
+  useSharedValue,
+  withTiming,
 } from 'react-native-reanimated';
+import Svg, { Circle, Line } from 'react-native-svg';
+import {
+  formatAttendancePercentage,
+  isAttendanceEligible,
+} from '@/lib/database/calculations';
 import { Colors } from '@/theme/colors';
 import { Typography } from '@/theme/typography';
 
+const AnimatedCircle = Animated.createAnimatedComponent(Circle);
+
 interface AttendanceRingProps {
   percentage: number;
+  attended?: number;
+  held?: number;
   size?: number;
   strokeWidth?: number;
   label?: string;
@@ -24,64 +33,102 @@ interface AttendanceRingProps {
 
 export function AttendanceRing({
   percentage,
+  attended,
+  held,
   size = 180,
   strokeWidth = 12,
   label,
   sublabel,
 }: AttendanceRingProps) {
+  const hasCounts = attended !== undefined && held !== undefined;
+  const isZeroHeld = hasCounts && held === 0;
+  const isEligible = hasCounts
+    ? isAttendanceEligible(attended!, held!)
+    : percentage >= 75;
+
   const getColor = () => {
+    if (isZeroHeld) return Colors.dark.textMuted;
+    if (!isEligible) return Colors.danger;
     if (percentage >= 85) return Colors.success;
-    if (percentage >= 75) return Colors.amber;
-    return Colors.danger;
+    return Colors.amber;
   };
 
-  const displayPercentage = Math.min(100, Math.max(0, percentage));
+  const displayPercentage = isZeroHeld ? 0 : Math.min(100, Math.max(0, percentage));
+  const percentageLabel = hasCounts
+    ? formatAttendancePercentage(attended!, held!)
+    : `${percentage.toFixed(2)}%`;
   const color = getColor();
 
-  // Ring dimensions
+  const center = size / 2;
   const radius = (size - strokeWidth) / 2;
   const circumference = 2 * Math.PI * radius;
-  const fillPercentage = (displayPercentage / 100) * circumference;
-  const dashOffset = circumference - fillPercentage;
+
+  const progress = useSharedValue(displayPercentage / 100);
+
+  useEffect(() => {
+    progress.value = withTiming(displayPercentage / 100, {
+      duration: 550,
+      easing: Easing.out(Easing.cubic),
+    });
+  }, [displayPercentage, progress]);
+
+  const animatedProps = useAnimatedProps(() => ({
+    strokeDashoffset: circumference * (1 - progress.value),
+  }));
+
+  const thresholdAngleRad = ((0.75 * 360 - 90) * Math.PI) / 180;
+  const tickInnerR = radius - strokeWidth * 0.55;
+  const tickOuterR = radius + strokeWidth * 0.55;
+  const x1 = center + tickInnerR * Math.cos(thresholdAngleRad);
+  const y1 = center + tickInnerR * Math.sin(thresholdAngleRad);
+  const x2 = center + tickOuterR * Math.cos(thresholdAngleRad);
+  const y2 = center + tickOuterR * Math.sin(thresholdAngleRad);
 
   return (
     <View style={[styles.container, { width: size, height: size }]}>
-      {/* Background ring */}
-      <View
-        style={[
-          styles.ring,
-          {
-            width: size,
-            height: size,
-            borderRadius: size / 2,
-            borderWidth: strokeWidth,
-            borderColor: Colors.dark.border,
-          },
-        ]}
-      />
+      <Svg width={size} height={size}>
+        <Circle
+          cx={center}
+          cy={center}
+          r={radius}
+          stroke={Colors.dark.border}
+          strokeWidth={strokeWidth}
+          fill="none"
+        />
+        <AnimatedCircle
+          cx={center}
+          cy={center}
+          r={radius}
+          stroke={color}
+          strokeWidth={strokeWidth}
+          strokeDasharray={`${circumference} ${circumference}`}
+          animatedProps={animatedProps}
+          strokeLinecap="round"
+          fill="none"
+          originX={center}
+          originY={center}
+          rotation="-90"
+        />
+        <Line
+          x1={x1}
+          y1={y1}
+          x2={x2}
+          y2={y2}
+          stroke={Colors.dark.text}
+          strokeWidth={2}
+          strokeLinecap="round"
+        />
+      </Svg>
 
-      {/* Foreground ring (simplified - using a partial border) */}
-      <View
-        style={[
-          styles.ring,
-          {
-            width: size,
-            height: size,
-            borderRadius: size / 2,
-            borderWidth: strokeWidth,
-            borderColor: color,
-            borderRightColor: displayPercentage < 25 ? 'transparent' : color,
-            borderBottomColor: displayPercentage < 50 ? 'transparent' : color,
-            borderLeftColor: displayPercentage < 75 ? 'transparent' : color,
-            transform: [{ rotate: '-90deg' }],
-          },
-        ]}
-      />
-
-      {/* Center content */}
-      <View style={styles.centerContent}>
-        <Text style={[styles.percentageText, { color }]}>
-          {Math.round(percentage)}%
+      <View style={[StyleSheet.absoluteFill, styles.centerContent]}>
+        <Text
+          style={[
+            isZeroHeld ? styles.noClassesText : styles.percentageText,
+            { color },
+          ]}
+          numberOfLines={2}
+        >
+          {percentageLabel}
         </Text>
         {label && <Text style={styles.label}>{label}</Text>}
         {sublabel && <Text style={styles.sublabel}>{sublabel}</Text>}
@@ -95,9 +142,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  ring: {
-    position: 'absolute',
-  },
   centerContent: {
     alignItems: 'center',
     justifyContent: 'center',
@@ -106,6 +150,12 @@ const styles = StyleSheet.create({
     fontSize: Typography.size['3xl'],
     fontWeight: Typography.weight.heavy,
     letterSpacing: Typography.letterSpacing.tight,
+  },
+  noClassesText: {
+    fontSize: Typography.size.md,
+    fontWeight: Typography.weight.bold,
+    textAlign: 'center',
+    paddingHorizontal: 16,
   },
   label: {
     fontSize: Typography.size.sm,
@@ -116,6 +166,6 @@ const styles = StyleSheet.create({
   sublabel: {
     fontSize: Typography.size.xs,
     color: Colors.dark.textMuted,
-    marginTop: 2,
+    marginTop: 1,
   },
 });

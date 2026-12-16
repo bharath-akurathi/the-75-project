@@ -2,7 +2,7 @@
   "expo": {
     "name": "The 75 Project",
     "slug": "the-75-project",
-    "version": "1.0.0",
+    "version": "3.0.0",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
     "scheme": "the75project",
@@ -26,7 +26,8 @@
       "permissions": [
         "CAMERA",
         "READ_EXTERNAL_STORAGE"
-      ]
+      ],
+      "predictiveBackGestureEnabled": false
     },
     "web": {
       "output": "single",
@@ -44,6 +45,8 @@
       ],
       "expo-sqlite",
       "expo-secure-store",
+      "@react-native-community/datetimepicker",
+      "expo-sharing",
       [
         "expo-notifications",
         {
@@ -58,7 +61,7 @@
     },
     "extra": {
       "eas": {
-        "projectId": ""
+        "projectId": "01c1b97d-1370-435d-979a-3a3d91654cd6"
       }
     }
   }

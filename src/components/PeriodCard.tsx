@@ -1,9 +1,9 @@
 /**
  * The 75 Project — Period Card Component
- * Shows subject info with 3 status buttons + trash icon
+ * Shows subject info (including LAB/EXTRA badges & period spans) with 3 status buttons + cancel action
  */
 
-import React, { useState } from 'react';
+import React from 'react';
 import {
   View,
   Text,
@@ -11,7 +11,7 @@ import {
   StyleSheet,
   Alert,
 } from 'react-native';
-import { Ionicons } from '@expo/vector-icons';
+import Ionicons from '@expo/vector-icons/Ionicons';
 import * as Haptics from 'expo-haptics';
 import { Colors } from '@/theme/colors';
 import { Typography } from '@/theme/typography';
@@ -22,22 +22,58 @@ export type PeriodStatus = 'present' | 'absent' | 'cancelled';
 
 interface PeriodCardProps {
   periodNum: number;
+  endPeriodNum?: number | null;
   subjectName: string;
   subjectType: string;
   startTime?: string;
   endTime?: string;
   status: PeriodStatus;
+  disabled?: boolean;
+  isExtra?: boolean;
   onStatusChange: (status: PeriodStatus) => void;
-  onDelete: () => void;
+  onDelete?: () => void;
 }
+
+const STATUS_BUTTONS: Array<{
+  key: PeriodStatus;
+  label: string;
+  activeIcon: keyof typeof Ionicons.glyphMap;
+  inactiveIcon: keyof typeof Ionicons.glyphMap;
+  color: string;
+}> = [
+  {
+    key: 'present',
+    label: 'Present',
+    activeIcon: 'checkmark-circle',
+    inactiveIcon: 'checkmark-circle-outline',
+    color: Colors.success,
+  },
+  {
+    key: 'absent',
+    label: 'Absent',
+    activeIcon: 'close-circle',
+    inactiveIcon: 'close-circle-outline',
+    color: Colors.absent.text,
+  },
+  {
+    key: 'cancelled',
+    label: 'Cancelled',
+    activeIcon: 'ban',
+    inactiveIcon: 'ban-outline',
+    color: Colors.cancelled.text,
+  },
+];
 
 export function PeriodCard({
   periodNum,
+  endPeriodNum,
   subjectName,
   subjectType,
   startTime,
   endTime,
   status,
+  disabled = false,
+  isExtra = false,
   onStatusChange,
   onDelete,
 }: PeriodCardProps) {
@@ -48,128 +84,118 @@ export function PeriodCard({
   };
 
   const currentColors = statusColors[status];
+  const isLab = subjectType === 'lab';
+  const hasSpannedPeriods = Boolean(endPeriodNum && endPeriodNum > periodNum);
+
+  const periodBadgeLabel = hasSpannedPeriods ? `P${periodNum}-${endPeriodNum}` : `P${periodNum}`;
+  const periodRangeLabel = hasSpannedPeriods
+    ? `Periods ${periodNum}-${endPeriodNum}`
+    : `Period ${periodNum}`;
+
+  const timeDisplay =
+    startTime && endTime
+      ? `${formatTime(startTime)} - ${formatTime(endTime)}`
+      : periodRangeLabel;
 
   const handleStatusPress = (newStatus: PeriodStatus) => {
+    if (disabled) return;
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     onStatusChange(newStatus);
   };
 
   const handleDelete = () => {
+    if (disabled || !onDelete) return;
     Alert.alert(
-      'Delete Period',
-      `Remove "${subjectName}" (Period ${periodNum}) from today?`,
+      isExtra ? 'Remove Extra Class' : 'Cancel Period',
+      isExtra
+        ? `Remove extra class "${subjectName}" (${periodRangeLabel}) from today?`
+        : `Mark "${subjectName}" (${periodRangeLabel}) as cancelled for today?`,
       [
         { text: 'Cancel', style: 'cancel' },
         {
-          text: 'Delete',
+          text: isExtra ? 'Remove' : 'Mark Cancelled',
           style: 'destructive',
           onPress: () => {
-            Alert.alert(
-              'Are you sure?',
-              'This will mark this period as cancelled for today.',
-              [
-                { text: 'No', style: 'cancel' },
-                {
-                  text: 'Yes, Delete',
-                  style: 'destructive',
-                  onPress: () => {
-                    Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
-                    onDelete();
-                  },
-                },
-              ]
-            );
+            Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+            onDelete();
           },
         },
       ]
     );
   };
 
-  const timeDisplay = startTime && endTime
-    ? `${formatTime(startTime)} - ${formatTime(endTime)}`
-    : `Period ${periodNum}`;
-
   return (
     <View style={[styles.card, { backgroundColor: currentColors.bg, borderColor: currentColors.border }]}>
-      {/* Header Row */}
       <View style={styles.header}>
         <View style={styles.headerLeft}>
           <View style={[styles.periodBadge, { backgroundColor: currentColors.border }]}>
-            <Text style={[styles.periodNum, { color: currentColors.text }]}>P{periodNum}</Text>
+            <Text style={[styles.periodNum, { color: currentColors.text }]}>
+              {periodBadgeLabel}
+            </Text>
           </View>
           <View style={styles.subjectInfo}>
-            <Text style={styles.subjectName} numberOfLines={1}>{subjectName}</Text>
+            <View style={styles.subjectTitleRow}>
+              <Text style={styles.subjectName} numberOfLines={1}>
+                {subjectName}
+              </Text>
+              {isLab && (
+                <View style={styles.labBadge}>
+                  <Text style={styles.labBadgeText}>LAB</Text>
+                </View>
+              )}
+              {isExtra && (
+                <View style={styles.extraBadge}>
+                  <Text style={styles.extraBadgeText}>EXTRA</Text>
+                </View>
+              )}
+            </View>
             <Text style={styles.timeText}>{timeDisplay}</Text>
           </View>
         </View>
 
-        {/* Trash Icon */}
-        <TouchableOpacity onPress={handleDelete} style={styles.trashButton} hitSlop={8}>
-          <Ionicons name="trash-outline" size={14} color={Colors.dark.textMuted} />
-        </TouchableOpacity>
+        {onDelete && (
+          <TouchableOpacity
+            onPress={handleDelete}
+            style={styles.trashButton}
+            hitSlop={8}
+            disabled={disabled}
+          >
+            <Ionicons name="trash-outline" size={14} color={Colors.dark.textMuted} />
+          </TouchableOpacity>
+        )}
       </View>
 
-      {/* Status Buttons Row */}
       <View style={styles.buttonRow}>
-        <TouchableOpacity
-          style={[
-            styles.statusButton,
-            status === 'present' && styles.activeButton,
-            status === 'present' && { backgroundColor: Colors.success, borderColor: Colors.success },
-          ]}
-          onPress={() => handleStatusPress('present')}
-        >
-          <Ionicons
-            name={status === 'present' ? 'checkmark-circle' : 'checkmark-circle-outline'}
-            size={16}
-            color={status === 'present' ? '#fff' : Colors.success}
-          />
-          <Text style={[
-            styles.buttonText,
-            status === 'present' && styles.activeButtonText,
-            { color: status === 'present' ? '#fff' : Colors.success },
-          ]}>Present</Text>
-        </TouchableOpacity>
-
-        <TouchableOpacity
-          style={[
-            styles.statusButton,
-            status === 'absent' && styles.activeButton,
-            status === 'absent' && { backgroundColor: Colors.absent.text, borderColor: Colors.absent.text },
-          ]}
-          onPress={() => handleStatusPress('absent')}
-        >
-          <Ionicons
-            name={status === 'absent' ? 'close-circle' : 'close-circle-outline'}
-            size={16}
-            color={status === 'absent' ? '#fff' : Colors.absent.text}
-          />
-          <Text style={[
-            styles.buttonText,
-            status === 'absent' && styles.activeButtonText,
-            { color: status === 'absent' ? '#fff' : Colors.absent.text },
-          ]}>Absent</Text>
-        </TouchableOpacity>
-
-        <TouchableOpacity
-          style={[
-            styles.statusButton,
-            status === 'cancelled' && styles.activeButton,
-            status === 'cancelled' && { backgroundColor: Colors.cancelled.text, borderColor: Colors.cancelled.text },
-          ]}
-          onPress={() => handleStatusPress('cancelled')}
-        >
-          <Ionicons
-            name={status === 'cancelled' ? 'ban' : 'ban-outline'}
-            size={16}
-            color={status === 'cancelled' ? '#fff' : Colors.cancelled.text}
-          />
-          <Text style={[
-            styles.buttonText,
-            status === 'cancelled' && styles.activeButtonText,
-            { color: status === 'cancelled' ? '#fff' : Colors.cancelled.text },
-          ]}>Cancelled</Text>
-        </TouchableOpacity>
+        {STATUS_BUTTONS.map((btn) => {
+          const isActive = status === btn.key;
+          return (
+            <TouchableOpacity
+              key={btn.key}
+              style={[
+                styles.statusButton,
+                isActive && styles.activeButton,
+                isActive && { backgroundColor: btn.color, borderColor: btn.color },
+              ]}
+              onPress={() => handleStatusPress(btn.key)}
+              disabled={disabled}
+            >
+              <Ionicons
+                name={isActive ? btn.activeIcon : btn.inactiveIcon}
+                size={16}
+                color={isActive ? '#fff' : btn.color}
+              />
+              <Text
+                style={[
+                  styles.buttonText,
+                  isActive && styles.activeButtonText,
+                  { color: isActive ? '#fff' : btn.color },
+                ]}
+              >
+                {btn.label}
+              </Text>
+            </TouchableOpacity>
+          );
+        })}
       </View>
     </View>
   );
@@ -184,8 +210,8 @@ const styles = StyleSheet.create({
   },
   header: {
     flexDirection: 'row',
-    alignItems: 'center',
     justifyContent: 'space-between',
+    alignItems: 'center',
     marginBottom: Spacing.md,
   },
   headerLeft: {
@@ -194,8 +220,9 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   periodBadge: {
-    width: 36,
+    minWidth: 38,
     height: 36,
+    paddingHorizontal: 8,
     borderRadius: BorderRadius.sm,
     alignItems: 'center',
     justifyContent: 'center',
@@ -208,16 +235,49 @@ const styles = StyleSheet.create({
   subjectInfo: {
     flex: 1,
   },
+  subjectTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.xs,
+  },
   subjectName: {
     fontSize: Typography.size.md,
     fontWeight: Typography.weight.semibold,
     color: Colors.dark.text,
-    marginBottom: 2,
+    flexShrink: 1,
+  },
+  labBadge: {
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: BorderRadius.full,
+    backgroundColor: 'rgba(245, 158, 11, 0.16)',
+    borderWidth: 1,
+    borderColor: Colors.amber,
+  },
+  labBadgeText: {
+    fontSize: 10,
+    fontWeight: Typography.weight.bold,
+    color: Colors.amber,
+    letterSpacing: Typography.letterSpacing.wider,
+  },
+  extraBadge: {
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: BorderRadius.full,
+    backgroundColor: 'rgba(244, 63, 94, 0.16)',
+    borderWidth: 1,
+    borderColor: Colors.rose,
+  },
+  extraBadgeText: {
+    fontSize: 10,
+    fontWeight: Typography.weight.bold,
+    color: Colors.rose,
+    letterSpacing: Typography.letterSpacing.wider,
   },
   timeText: {
     fontSize: Typography.size.xs,
     color: Colors.dark.textMuted,
-    letterSpacing: Typography.letterSpacing.wide,
+    marginTop: 2,
   },
   trashButton: {
     padding: Spacing.xs,
@@ -232,12 +292,12 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 4,
+    gap: 5,
     paddingVertical: Spacing.sm,
     borderRadius: BorderRadius.sm,
     borderWidth: 1,
     borderColor: Colors.dark.border,
-    backgroundColor: 'transparent',
+    backgroundColor: 'rgba(255, 255, 255, 0.03)',
   },
   activeButton: {
     borderWidth: 1,
@@ -247,6 +307,6 @@ const styles = StyleSheet.create({
     fontWeight: Typography.weight.medium,
   },
   activeButtonText: {
-    color: '#fff',
+    fontWeight: Typography.weight.bold,
   },
 });

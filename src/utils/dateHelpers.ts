@@ -23,11 +23,32 @@ export function formatDate(date: Date): string {
 }
 
 /**
- * Parse a YYYY-MM-DD string back to a Date
+ * Parse a YYYY-MM-DD string back to a Date in local midnight
  */
 export function parseDate(dateStr: string): Date {
   const [year, month, day] = dateStr.split('-').map(Number);
   return new Date(year, month - 1, day);
+}
+
+/**
+ * Returns the YYYY-MM-DD string immediately preceding the given YYYY-MM-DD date string.
+ */
+export function getPreviousDateStr(dateStr: string): string {
+  const date = parseDate(dateStr);
+  date.setDate(date.getDate() - 1);
+  return formatDate(date);
+}
+
+/**
+ * Returns the inclusive upper date bound min(today, semesterEnd) or today when semesterEnd is empty.
+ */
+export function getEffectiveEndDateStr(
+  semesterEnd?: string | null,
+  todayStr: string = formatDate(new Date())
+): string {
+  const trimmedEnd = semesterEnd?.trim();
+  if (!trimmedEnd) return todayStr;
+  return trimmedEnd < todayStr ? trimmedEnd : todayStr;
 }
 
 /**
@@ -63,7 +84,7 @@ export function getWeekdaysBetween(
     const isExcluded = normalizedExcludes.some(
       r => current >= r.start && current <= r.end
     );
-    
+
     if (!isExcluded) {
       const dayName = getDayOfWeek(current);
       if (dayName !== 'Sunday') {
@@ -83,6 +104,75 @@ export function formatDateDisplay(date: Date): string {
   const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
   const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
   return `${days[date.getDay()]}, ${months[date.getMonth()]} ${date.getDate()}`;
+}
+
+/**
+ * Parses a strict 24-hour HH:MM string into minutes since midnight, returning null if invalid.
+ */
+export function parseTimeToMinutes(timeStr: string): number | null {
+  const trimmed = timeStr.trim();
+  const match = /^(\d{2}):(\d{2})$/.exec(trimmed);
+  if (!match) return null;
+  const hours = Number(match[1]);
+  const minutes = Number(match[2]);
+  if (hours < 0 || hours > 23 || minutes < 0 || minutes > 59) return null;
+  return hours * 60 + minutes;
+}
+
+export interface PeriodTimingValidationResult {
+  valid: boolean;
+  error?: string;
+}
+
+/**
+ * Validates period timing intervals for completeness, 24-hour range, non-reversed bounds,
+ * and non-overlapping schedules.
+ */
+export function validatePeriodTimings(
+  periods: Array<{ period_num: number; start_time: string; end_time: string }>
+): PeriodTimingValidationResult {
+  if (periods.length === 0) {
+    return { valid: false, error: 'Add at least one period before continuing.' };
+  }
+
+  const parsed: Array<{ period_num: number; start: number; end: number }> = [];
+  for (const p of periods) {
+    const start = parseTimeToMinutes(p.start_time);
+    if (start === null) {
+      return {
+        valid: false,
+        error: `Period ${p.period_num}: enter a valid 24-hour start time (HH:MM).`,
+      };
+    }
+    const end = parseTimeToMinutes(p.end_time);
+    if (end === null) {
+      return {
+        valid: false,
+        error: `Period ${p.period_num}: enter a valid 24-hour end time (HH:MM).`,
+      };
+    }
+    if (end <= start) {
+      return {
+        valid: false,
+        error: `Period ${p.period_num}: end time must be after start time.`,
+      };
+    }
+    parsed.push({ period_num: p.period_num, start, end });
+  }
+
+  const sorted = [...parsed].sort((a, b) => a.start - b.start || a.period_num - b.period_num);
+  for (let i = 1; i < sorted.length; i++) {
+    const prev = sorted[i - 1];
+    const curr = sorted[i];
+    if (curr.start < prev.end) {
+      return {
+        valid: false,
+        error: `Period ${prev.period_num} and Period ${curr.period_num} overlap in time.`,
+      };
+    }
+  }
+
+  return { valid: true };
 }
 
 /**
@@ -109,26 +199,30 @@ export function isToday(date: Date): boolean {
 }
 
 /**
- * Get an array of dates from semester start up to today
+ * Get an array of dates from semester start up to min(today, semesterEnd).
  */
-export function getDatesFromStart(startDateStr: string): Date[] {
+export function getDatesFromStart(
+  startDateStr: string,
+  endDateStr?: string | null,
+  todayStr: string = formatDate(new Date())
+): Date[] {
   const dates: Date[] = [];
   if (!startDateStr) return dates;
-  
+
+  const effectiveEndStr = getEffectiveEndDateStr(endDateStr, todayStr);
   const start = parseDate(startDateStr);
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
+  const end = parseDate(effectiveEndStr);
+  if (isNaN(start.getTime()) || isNaN(end.getTime())) return dates;
+
+  start.setHours(0, 0, 0, 0);
+  end.setHours(0, 0, 0, 0);
+  if (start > end) return dates;
 
   const current = new Date(start);
-  current.setHours(0, 0, 0, 0);
-
-  // Failsafe limit to prevent infinite loops or massive arrays (e.g. 1 year max)
-  let count = 0;
-  while (current <= today && count < 365) {
+  while (current <= end) {
     dates.push(new Date(current));
     current.setDate(current.getDate() + 1);
-    count++;
   }
-  
+
   return dates;
 }
