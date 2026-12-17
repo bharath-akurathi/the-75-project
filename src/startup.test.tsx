@@ -1,23 +1,18 @@
 import React from 'react';
 import { Text } from 'react-native';
+import { act } from '@testing-library/react-native';
 import { renderRouter, fireEvent } from 'expo-router/testing-library';
 import Root from './app/_layout';
 import Setup from './app/(onboarding)/_layout';
+import Welcome from './app/(onboarding)/welcome';
 import Done from './app/(onboarding)/done';
 import { useSetOnboarding } from './hooks/useOnboarding';
 import { getPreferences, setOnboardingComplete } from './database/queries';
 
-jest.mock('expo-sqlite', () => ({
-  SQLiteProvider: ({ children, onInit }: {
-    children: React.ReactNode;
-    onInit: (db: object) => Promise<void>;
-  }) => {
-    const React = require('react');
-    const [ready, setReady] = React.useState(false);
-    React.useEffect(() => { onInit({}).then(() => setReady(true)); }, [onInit]);
-    return ready ? children : null;
-  },
-  useSQLiteContext: () => ({}),
+// Exercise the real SQLiteProvider, including its memoization of children.
+jest.mock('../node_modules/expo-sqlite/build/ExpoSQLite', () => ({}));
+jest.mock('../node_modules/expo-sqlite/build/SQLiteDatabase', () => ({
+  openDatabaseAsync: async () => ({ closeAsync: async () => {} }),
 }));
 jest.mock('./database/migrations', () => ({ migrateDatabase: jest.fn() }));
 jest.mock('./database/queries', () => ({
@@ -34,7 +29,7 @@ function Home() {
 const routes = {
   _layout: Root,
   '(onboarding)/_layout': Setup,
-  '(onboarding)/welcome': () => <Text>Welcome</Text>,
+  '(onboarding)/welcome': Welcome,
   '(onboarding)/mode': () => null,
   '(onboarding)/semester': () => null,
   '(onboarding)/periods': () => null,
@@ -47,10 +42,23 @@ const routes = {
 
 beforeEach(() => jest.clearAllMocks());
 
+test('shows progress while preferences load, then opens the correct route', async () => {
+  let finish!: (prefs: { onboarding_complete: number }) => void;
+  (getPreferences as jest.Mock).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  const ui = await renderRouter(routes);
+  expect(ui.getByLabelText('Opening The 75 Project')).toBeTruthy();
+  expect(ui.queryByText('Home')).toBeNull();
+  expect(ui.queryByText('Set up my timetable')).toBeNull();
+
+  await act(async () => { finish({ onboarding_complete: 1 }); });
+  await ui.findByText('Home');
+  expect(ui.queryByLabelText('Opening The 75 Project')).toBeNull();
+});
+
 test('new installation opens welcome', async () => {
   (getPreferences as jest.Mock).mockResolvedValue({ onboarding_complete: 0 });
   const ui = await renderRouter(routes);
-  await ui.findByText('Welcome');
+  await ui.findByText('Set up my timetable');
   expect(ui.queryByText('Home')).toBeNull();
 });
 
@@ -58,7 +66,7 @@ test('existing setup opens home, reset immediately shows welcome', async () => {
   (getPreferences as jest.Mock).mockResolvedValue({ onboarding_complete: 1 });
   const ui = await renderRouter(routes);
   await fireEvent.press(await ui.findByText('Home'));
-  await ui.findByText('Welcome');
+  await ui.findByText('Set up my timetable');
   expect(getPreferences).toHaveBeenCalledTimes(1);
 });
 
