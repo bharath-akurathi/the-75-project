@@ -5,6 +5,9 @@
 
 import React, { useState, useCallback, useRef, useMemo } from 'react';
 import {
+  ActivityIndicator,
+  Alert,
+  FlatList,
   View,
   Text,
   ScrollView,
@@ -22,34 +25,39 @@ import type { TimetableSlotWithSubject, DailyException, UserPreferences, ExamPer
 import { PeriodCard, PeriodStatus } from '@/components/PeriodCard';
 import { EmptyState } from '@/components/EmptyState';
 import { Logo } from '@/components/Logo';
-import { getDayOfWeek, formatDate, formatDateDisplay, getDatesFromStart, getEffectiveEndDateStr, isToday } from '@/utils/dateHelpers';
+import { useToday } from '@/hooks/useToday';
+import { parseDate, getDayOfWeek, formatDate, formatDateDisplay, getDatesFromStart, getEffectiveEndDateStr } from '@/utils/dateHelpers';
 import { Colors } from '@/theme/colors';
 
 export default function TodayScreen() {
   const db = useSQLiteContext();
   const insets = useSafeAreaInsets();
-  const dateScrollerRef = useRef<ScrollView>(null);
-  const didInitialScrollRef = useRef(false);
+  const dateScrollerRef = useRef<FlatList<Date>>(null);
   const requestSeqRef = useRef(0);
-  const [selectedDate, setSelectedDate] = useState(new Date());
-  const [loadedDateStr, setLoadedDateStr] = useState(() => formatDate(new Date()));
+  const todayStr = useToday();
+  // A null selection follows today. Explicit history selections stay pinned.
+  const [historyDate, setHistoryDate] = useState<string | null>(null);
+  const dateStr = historyDate ?? todayStr;
+  const selectedDate = parseDate(dateStr);
+  const [loadedDateStr, setLoadedDateStr] = useState<string | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [slots, setSlots] = useState<TimetableSlotWithSubject[]>([]);
   const [exceptions, setExceptions] = useState<DailyException[]>([]);
   const [prefs, setPrefs] = useState<UserPreferences | null>(null);
   const [examPeriods, setExamPeriods] = useState<ExamPeriod[]>([]);
   const [refreshing, setRefreshing] = useState(false);
 
-  const todayStr = formatDate(new Date());
   const dayOfWeek = getDayOfWeek(selectedDate);
-  const dateStr = formatDate(selectedDate);
   const activeDateRef = useRef(dateStr);
   activeDateRef.current = dateStr;
   const isSunday = dayOfWeek === 'Sunday';
-  const isViewingToday = isToday(selectedDate);
+  const isViewingToday = dateStr === todayStr;
   const effectiveEndStr = getEffectiveEndDateStr(prefs?.semester_end, todayStr);
+  const semesterStart = prefs?.semester_start;
+  const semesterEnd = prefs?.semester_end;
   const dates = useMemo(
-    () => prefs ? getDatesFromStart(prefs.semester_start, prefs.semester_end, todayStr) : [],
-    [prefs, todayStr]
+    () => semesterStart ? getDatesFromStart(semesterStart, semesterEnd, todayStr).reverse() : [],
+    [semesterStart, semesterEnd, todayStr]
   );
   const isOutsideWindow = Boolean(
     prefs &&
@@ -61,11 +69,10 @@ export default function TodayScreen() {
 
   const isExamMode = examPeriods.some(ep => dateStr >= ep.start_date && dateStr <= ep.end_date);
 
-  const loadData = useCallback(async () => {
-    const requestId = ++requestSeqRef.current;
+  const readSchedule = useCallback(async (requestId: number) => {
     const targetDateStr = dateStr;
     const targetDayOfWeek = dayOfWeek;
-    const targetTodayStr = formatDate(new Date());
+    const targetTodayStr = todayStr;
 
     const [p, eps] = await Promise.all([getPreferences(db), getExamPeriods(db)]);
     if (requestSeqRef.current !== requestId) return;
@@ -98,11 +105,25 @@ export default function TodayScreen() {
     setSlots(s);
     setExceptions(e);
     setLoadedDateStr(targetDateStr);
-  }, [db, dayOfWeek, dateStr]);
+  }, [db, dayOfWeek, dateStr, todayStr]);
+
+  const loadData = useCallback(async () => {
+    const requestId = ++requestSeqRef.current;
+    setLoadFailed(false);
+    try {
+      await readSchedule(requestId);
+    } catch {
+      if (requestSeqRef.current === requestId) {
+        setLoadedDateStr(null);
+        setLoadFailed(true);
+      }
+    }
+  }, [readSchedule]);
 
   useFocusEffect(
     useCallback(() => {
-      loadData();
+      void loadData();
+      return () => { requestSeqRef.current++; };
     }, [loadData])
   );
 
@@ -126,27 +147,25 @@ export default function TodayScreen() {
   const handleStatusChange = async (slot: TimetableSlotWithSubject, newStatus: PeriodStatus) => {
     if (!isDateSynced || isOutsideWindow) return;
     const writeDate = loadedDateStr;
-    const writeSeq = requestSeqRef.current;
-    if (newStatus === 'present') {
-      // Remove exception (default is present)
-      await removeException(db, writeDate, slot.period_num, slot.subject_id);
-    } else {
-      await setException(db, writeDate, slot.period_num, slot.subject_id, newStatus);
-    }
-    if (activeDateRef.current !== writeDate || requestSeqRef.current !== writeSeq) {
+    try {
+      if (newStatus === 'present') {
+        await removeException(db, writeDate, slot.period_num, slot.subject_id);
+      } else {
+        await setException(db, writeDate, slot.period_num, slot.subject_id, newStatus);
+      }
+    } catch {
+      Alert.alert('Attendance wasn’t saved', 'Please try marking this class again.');
       return;
     }
+    // Refresh after every successful write, even when another class saved first.
+    if (activeDateRef.current !== writeDate) return;
     await loadData();
   };
 
   const handleJumpToToday = () => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    const target =
-      prefs?.semester_start && todayStr > effectiveEndStr && dates.length > 0
-        ? dates[dates.length - 1]
-        : new Date();
-    setSelectedDate(target);
-    dateScrollerRef.current?.scrollToEnd({ animated: true });
+    setHistoryDate(effectiveEndStr < todayStr ? effectiveEndStr : null);
+    dateScrollerRef.current?.scrollToOffset({ offset: 0, animated: true });
   };
 
   // Match day header stats strictly to active slots for this date
@@ -177,7 +196,7 @@ export default function TodayScreen() {
               <Logo size={32} />
               <Text style={styles.name}>The 75 Project</Text>
             </View>
-            {!isViewingToday && dates.length > 0 && (
+            {dateStr !== effectiveEndStr && dates.length > 0 && (
               <TouchableOpacity accessibilityRole="button" style={styles.jump} onPress={handleJumpToToday}>
                 <Ionicons name="return-up-forward" size={16} color={Colors.brand} />
                 <Text style={styles.jumpText}>{effectiveEndStr < todayStr ? 'Last day' : 'Today'}</Text>
@@ -191,41 +210,38 @@ export default function TodayScreen() {
             <Text style={styles.dateLabel}>{formatDateDisplay(selectedDate).split(', ')[1]}</Text>
           </View>
 
-          <ScrollView
+          <FlatList
             ref={dateScrollerRef}
+            data={dates}
+            keyExtractor={formatDate}
             horizontal
+            inverted
+            initialNumToRender={9}
+            windowSize={5}
             showsHorizontalScrollIndicator={false}
             contentContainerStyle={styles.dates}
-            onContentSizeChange={() => {
-              if (prefs && !didInitialScrollRef.current && dates.length > 0) {
-                didInitialScrollRef.current = true;
-                dateScrollerRef.current?.scrollToEnd({ animated: false });
-              }
-            }}
-          >
-            {dates.map(date => {
+            renderItem={({ item: date }) => {
               const selected = formatDate(date) === dateStr;
               return (
                 <TouchableOpacity
-                  key={formatDate(date)}
                   accessibilityRole="button"
                   accessibilityLabel={formatDateDisplay(date)}
                   accessibilityState={{ selected }}
                   style={[styles.chip, selected && styles.chipSelected]}
                   onPress={() => {
                     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-                    setSelectedDate(date);
+                    setHistoryDate(formatDate(date) === todayStr ? null : formatDate(date));
                   }}
                 >
                   <Text style={[styles.weekday, selected && styles.selectedText]}>
                     {getDayOfWeek(date).slice(0, 3)}
                   </Text>
                   <Text style={[styles.dayNumber, selected && styles.selectedText]}>{date.getDate()}</Text>
-                  {isToday(date) && <View style={[styles.todayMark, selected && styles.chipDark]} />}
+                  {formatDate(date) === todayStr && <View style={[styles.todayMark, selected && styles.chipDark]} />}
                 </TouchableOpacity>
               );
-            })}
-          </ScrollView>
+            }}
+          />
 
           {totalClasses > 0 && (
             <View style={styles.summary}>
@@ -241,14 +257,12 @@ export default function TodayScreen() {
           )}
         </View>
 
-        {!isDateSynced ? (
+        {loadFailed ? (
           <View style={styles.emptyContainer}>
-            <EmptyState
-              icon="hourglass-outline"
-              title="Loading Schedule"
-              subtitle="Loading classes for this date..."
-            />
+            <EmptyState icon="alert-circle-outline" title="Couldn’t load your schedule" subtitle="Pull down to try again." />
           </View>
+        ) : !isDateSynced ? (
+          <ActivityIndicator style={styles.emptyContainer} color={Colors.brand} accessibilityLabel="Loading schedule" />
         ) : isOutsideWindow ? (
           <View style={styles.emptyContainer}>
             <EmptyState
@@ -307,9 +321,9 @@ const styles = StyleSheet.create({
   header: { paddingBottom: 12 },
   masthead: {
     flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
-    paddingLeft: 15, paddingRight: 22, minHeight: 44,
+    paddingLeft: 20, paddingRight: 22, minHeight: 44,
   },
-  wordmark: { flexDirection: 'row', alignItems: 'center', gap: 4 },
+  wordmark: { flexDirection: 'row', alignItems: 'center', gap: 9 },
   name: { fontSize: 18, fontWeight: '700', color: Colors.dark.text, letterSpacing: -0.6 },
   jump: { flexDirection: 'row', alignItems: 'center', gap: 5, minHeight: 44 },
   jumpText: { color: Colors.brand, fontSize: 14, fontWeight: '600' },
@@ -320,13 +334,13 @@ const styles = StyleSheet.create({
   title: { color: Colors.dark.text, fontWeight: '800', fontSize: 44, letterSpacing: -2 },
   dot: { color: Colors.brand },
   dateLabel: { color: Colors.dark.textSecondary, fontSize: 17, fontWeight: '500' },
-  dates: { flexGrow: 1, justifyContent: 'flex-end', paddingHorizontal: 20, gap: 6 },
+  dates: { flexGrow: 1, justifyContent: 'flex-start', paddingHorizontal: 20, gap: 6 },
   chip: {
     alignItems: 'center', justifyContent: 'center', minWidth: 46, minHeight: 70,
     paddingVertical: 12, paddingHorizontal: 5, borderRadius: 28, backgroundColor: Colors.dark.bgElevated,
   },
   chipSelected: { backgroundColor: Colors.brand },
-  weekday: { color: Colors.dark.textMuted, fontSize: 12, fontWeight: '500' },
+  weekday: { color: Colors.dark.textSecondary, fontSize: 12, fontWeight: '500' },
   dayNumber: { color: Colors.dark.text, marginTop: 3, fontSize: 19, fontWeight: '700' },
   selectedText: { color: Colors.dark.bg },
   todayMark: { position: 'absolute', bottom: 7, width: 4, height: 4, borderRadius: 2, backgroundColor: Colors.brand },

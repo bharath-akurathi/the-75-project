@@ -3,8 +3,8 @@
  */
 
 import React from 'react';
-import { ScrollView, View, Text, TouchableOpacity, StyleSheet } from 'react-native';
-import { useRouter } from 'expo-router';
+import { Alert, ScrollView, View, Text, TouchableOpacity, StyleSheet } from 'react-native';
+import { useSetOnboarding } from '@/hooks/useOnboarding';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useSQLiteContext } from 'expo-sqlite';
 import Ionicons from '@expo/vector-icons/Ionicons';
@@ -15,14 +15,19 @@ import { Typography } from '@/theme/typography';
 import { Spacing, BorderRadius } from '@/theme/spacing';
 
 export default function DoneScreen() {
-  const router = useRouter();
+  const setComplete = useSetOnboarding();
   const insets = useSafeAreaInsets();
   const db = useSQLiteContext();
 
   const handleFinish = async () => {
-    await setOnboardingComplete(db);
+    try {
+      await setOnboardingComplete(db);
+    } catch {
+      Alert.alert('Couldn’t finish setup', 'Please try again.');
+      return;
+    }
     Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-    router.replace('/(tabs)');
+    setComplete(true);
   };
 
   return (

@@ -109,8 +109,8 @@ export function PeriodCard({
 
 const styles = StyleSheet.create({
   card: {
-    backgroundColor: Colors.dark.bgCard, borderRadius: 22,
-    padding: 16, marginBottom: 12, marginHorizontal: 18,
+    backgroundColor: Colors.dark.bgCard, borderRadius: 22, borderWidth: 1, borderColor: Colors.dark.border,
+    padding: 16, marginBottom: 12, marginHorizontal: 20,
   },
   meta: { flexDirection: 'row', alignItems: 'center', gap: 10, flexWrap: 'wrap' },
   period: { fontWeight: '700', fontSize: 13, color: Colors.brand },

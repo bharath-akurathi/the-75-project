@@ -1,91 +1,68 @@
-/**
- * The 75 Project — Root Layout
- * Wraps app in GestureHandlerRootView + SQLiteProvider
- * Routes to onboarding or main tabs based on onboarding_complete
- */
-
-import React, { useEffect, useState } from 'react';
-import { View, StyleSheet, StatusBar } from 'react-native';
-import { Stack, useRouter, useSegments } from 'expo-router';
+import React, { useCallback, useState } from 'react';
+import { View, Text, TouchableOpacity, StyleSheet, StatusBar } from 'react-native';
+import { Stack, type ErrorBoundaryProps } from 'expo-router';
+import { isRunningInExpoGo } from 'expo';
+import * as SplashScreen from 'expo-splash-screen';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
-import { SQLiteProvider, useSQLiteContext } from 'expo-sqlite';
+import { SQLiteProvider, type SQLiteDatabase } from 'expo-sqlite';
 import { migrateDatabase } from '@/database/migrations';
 import { getPreferences } from '@/database/queries';
+import { OnboardingContext } from '@/hooks/useOnboarding';
 import { Colors } from '@/theme/colors';
 
-function NavigationGuard({ children }: { children: React.ReactNode }) {
-  const db = useSQLiteContext();
-  const router = useRouter();
-  const segments = useSegments();
-  const [isReady, setIsReady] = useState(false);
-  const [onboardingComplete, setOnboardingComplete] = useState(false);
+if (!isRunningInExpoGo()) SplashScreen.setOptions({ duration: 0, fade: false });
 
-  // Re-check DB on every segment change so we pick up the state after done.tsx
-  useEffect(() => {
-    let cancelled = false;
-    (async () => {
-      try {
-        const prefs = await getPreferences(db);
-        if (!cancelled) {
-          setOnboardingComplete(prefs.onboarding_complete === 1);
-        }
-      } catch {
-        if (!cancelled) setOnboardingComplete(false);
-      }
-      if (!cancelled) setIsReady(true);
-    })();
-    return () => { cancelled = true; };
-  }, [db, segments]);
-
-  useEffect(() => {
-    if (!isReady) return;
-
-    const inOnboarding = segments[0] === '(onboarding)';
-
-    if (!onboardingComplete && !inOnboarding) {
-      router.replace('/(onboarding)/welcome');
-    } else if (onboardingComplete && inOnboarding) {
-      router.replace('/(tabs)');
-    }
-  }, [isReady, onboardingComplete, segments, router]);
-
-  if (!isReady) {
-    return <View style={styles.loading} />;
-  }
-
-  return <>{children}</>;
+export function ErrorBoundary({ retry }: ErrorBoundaryProps) {
+  return (
+    <View style={[styles.root, styles.error]}>
+      <Text style={styles.message}>Couldn’t open The 75 Project.</Text>
+      <TouchableOpacity accessibilityRole="button" style={styles.retry} onPress={retry}>
+        <Text style={styles.label}>Try again</Text>
+      </TouchableOpacity>
+    </View>
+  );
 }
 
 export default function RootLayout() {
+  const [complete, setComplete] = useState<boolean | null>(null);
+  // SQLiteProvider mounts its children only after this callback finishes.
+  const initialize = useCallback(async (db: SQLiteDatabase) => {
+    await migrateDatabase(db);
+    const prefs = await getPreferences(db);
+    setComplete(prefs.onboarding_complete === 1);
+  }, []);
+
   return (
     <GestureHandlerRootView style={styles.root}>
       <StatusBar barStyle="light-content" backgroundColor={Colors.dark.bg} />
-      <SQLiteProvider databaseName="the75.db" onInit={migrateDatabase}>
-        <NavigationGuard>
+      <SQLiteProvider databaseName="the75.db" onInit={initialize}>
+        <OnboardingContext.Provider value={setComplete}>
           <Stack
             screenOptions={{
               headerShown: false,
               contentStyle: { backgroundColor: Colors.dark.bg },
-              animation: 'fade',
               gestureEnabled: false,
             }}
           >
-            <Stack.Screen name="(onboarding)" />
-            <Stack.Screen name="(tabs)" />
+            <Stack.Protected guard={complete === false}>
+              <Stack.Screen name="(onboarding)" options={{ animation: 'none' }} />
+            </Stack.Protected>
+            <Stack.Protected guard={complete === true}>
+              <Stack.Screen name="(tabs)" options={{ animation: 'none' }} />
+              <Stack.Screen name="manage-exams" />
+              <Stack.Screen name="manage-subjects" />
+            </Stack.Protected>
           </Stack>
-        </NavigationGuard>
+        </OnboardingContext.Provider>
       </SQLiteProvider>
     </GestureHandlerRootView>
   );
 }
 
 const styles = StyleSheet.create({
-  root: {
-    flex: 1,
-    backgroundColor: Colors.dark.bg,
-  },
-  loading: {
-    flex: 1,
-    backgroundColor: Colors.dark.bg,
-  },
+  root: { flex: 1, backgroundColor: Colors.dark.bg },
+  error: { alignItems: 'center', justifyContent: 'center', gap: 20, padding: 24 },
+  message: { fontSize: 20, fontWeight: '600', color: Colors.dark.text, textAlign: 'center' },
+  retry: { borderRadius: 24, paddingHorizontal: 28, paddingVertical: 14, backgroundColor: Colors.brand },
+  label: { color: Colors.dark.bg, fontWeight: '700', fontSize: 16 },
 });

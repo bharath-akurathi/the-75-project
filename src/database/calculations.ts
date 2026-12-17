@@ -418,10 +418,10 @@ export function computeAttendanceReport({
 // Database-Backed Report Loaders
 // ============================================================
 
-export async function loadAttendanceReport(
+export async function loadAttendanceSnapshot(
   db: SQLiteDatabase,
   semesterStartOverride?: string
-): Promise<AttendanceReport> {
+) {
   const today = formatDate(new Date());
   const [prefs, subjects, slots, examPeriods, manualAdjustments, exceptions] = await Promise.all([
     getPreferences(db),
@@ -435,7 +435,7 @@ export async function loadAttendanceReport(
   const semesterStart =
     semesterStartOverride !== undefined ? semesterStartOverride : prefs.semester_start;
 
-  return computeAttendanceReport({
+  const report = computeAttendanceReport({
     semesterStart,
     semesterEnd: prefs.semester_end,
     todayStr: today,
@@ -445,6 +445,15 @@ export async function loadAttendanceReport(
     examPeriods,
     manualAdjustments,
   });
+  return { prefs, report };
+}
+
+export async function loadAttendanceReport(
+  db: SQLiteDatabase,
+  semesterStartOverride?: string
+): Promise<AttendanceReport> {
+  const { report } = await loadAttendanceSnapshot(db, semesterStartOverride);
+  return report;
 }
 
 export async function calculateAggregate(

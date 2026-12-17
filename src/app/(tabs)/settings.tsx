@@ -40,6 +40,7 @@ import { JsonPasteModal } from '@/components/JsonPasteModal';
 import { validateTimetableJson } from '@/utils/jsonValidator';
 import { formatDate, formatDateDisplay, parseDate } from '@/utils/dateHelpers';
 import { runCsvExportWithFeedback } from '@/utils/exportService';
+import { useSetOnboarding } from '@/hooks/useOnboarding';
 import { Logo } from '@/components/Logo';
 import { Colors } from '@/theme/colors';
 import { Typography } from '@/theme/typography';
@@ -49,6 +50,7 @@ const DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'
 
 export default function SettingsScreen() {
   const db = useSQLiteContext();
+  const setComplete = useSetOnboarding();
   const [prefs, setPrefs] = useState<UserPreferences | null>(null);
   const [subjects, setSubjects] = useState<Subject[]>([]);
   const [slots, setSlots] = useState<TimetableSlotWithSubject[]>([]);
@@ -355,10 +357,7 @@ export default function SettingsScreen() {
                     try {
                       await resetAllData(db);
                       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error);
-                      if (router.canDismiss()) {
-                        router.dismissAll();
-                      }
-                      router.replace('/(onboarding)/welcome');
+                      setComplete(false);
                     } catch {
                       Alert.alert(
                         'Reset Failed',

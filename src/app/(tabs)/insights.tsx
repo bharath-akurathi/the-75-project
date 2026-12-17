@@ -3,8 +3,10 @@
  * Shows aggregate or per-subject attendance stats
  */
 
-import React, { useState, useCallback } from 'react';
+import React, { useState, useRef, useCallback } from 'react';
 import {
+  ActivityIndicator,
+  Alert,
   View,
   Text,
   ScrollView,
@@ -16,13 +18,9 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useSQLiteContext } from 'expo-sqlite';
 import { useFocusEffect, useRouter } from 'expo-router';
 import * as Haptics from 'expo-haptics';
-import { getPreferences, setCalculationMode } from '@/database/queries';
-import {
-  calculateAggregate,
-  calculatePerSubject,
-  type AggregateResult,
-  type SubjectResult,
-} from '@/database/calculations';
+import { setCalculationMode } from '@/database/queries';
+import { loadAttendanceSnapshot, type AggregateResult, type SubjectResult } from '@/database/calculations';
+import { useToday } from '@/hooks/useToday';
 import { AttendanceRing } from '@/components/AttendanceRing';
 import { SubjectRow } from '@/components/SubjectRow';
 import { EmptyState } from '@/components/EmptyState';
@@ -36,34 +34,31 @@ export default function InsightsScreen() {
   const [aggregateData, setAggregateData] = useState<AggregateResult | null>(null);
   const [subjectData, setSubjectData] = useState<SubjectResult[]>([]);
   const [refreshing, setRefreshing] = useState(false);
-  const [hasData, setHasData] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const [savingMode, setSavingMode] = useState(false);
+  const scroll = useRef<ScrollView>(null);
+  const request = useRef(0);
+  const today = useToday();
 
   const loadData = useCallback(async () => {
-    const prefs = await getPreferences(db);
-    setMode(prefs.calculation_mode);
-
-    if (!prefs.semester_start) {
-      setHasData(false);
-      return;
-    }
-
-    // Always fetch per-subject data so we can show it in both modes
-    const subjectResults = await calculatePerSubject(db, prefs.semester_start);
-    setSubjectData(subjectResults);
-
-    if (prefs.calculation_mode === 'aggregate') {
-      const result = await calculateAggregate(db, prefs.semester_start);
-      setAggregateData(result);
-      setHasData(result.totalHeld > 0 || subjectResults.length > 0);
-    } else {
-      setHasData(subjectResults.length > 0);
+    const id = ++request.current;
+    setFailed(false);
+    try {
+      const { prefs, report } = await loadAttendanceSnapshot(db);
+      if (id !== request.current) return;
+      setMode(prefs.calculation_mode);
+      setSubjectData(prefs.semester_start ? report.subjectResults : []);
+      setAggregateData(report.aggregate);
+    } catch {
+      if (id === request.current) setFailed(true);
     }
   }, [db]);
 
   useFocusEffect(
     useCallback(() => {
-      loadData();
-    }, [loadData])
+      void loadData();
+      return () => { request.current++; };
+    }, [loadData, today])
   );
 
   const onRefresh = async () => {
@@ -76,10 +71,18 @@ export default function InsightsScreen() {
   };
 
   const handleSwitchMode = async (nextMode: 'aggregate' | 'per_subject') => {
-    if (nextMode === mode) return;
+    if (nextMode === mode || savingMode) return;
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-    await setCalculationMode(db, nextMode);
-    await loadData();
+    setSavingMode(true);
+    try {
+      await setCalculationMode(db, nextMode);
+      setMode(nextMode);
+      scroll.current?.scrollTo({ y: 0, animated: false });
+    } catch {
+      Alert.alert('Couldn’t save your attendance mode', 'Please try again.');
+    } finally {
+      setSavingMode(false);
+    }
   };
 
   const handleOpenSubject = (subjectId: number) => {
@@ -101,6 +104,7 @@ export default function InsightsScreen() {
               <TouchableOpacity
                 key={option}
                 accessibilityRole="tab"
+                disabled={savingMode || !aggregateData || failed || refreshing}
                 accessibilityState={{ selected }}
                 style={[styles.option, selected && styles.selected]}
                 onPress={() => handleSwitchMode(option)}
@@ -114,13 +118,18 @@ export default function InsightsScreen() {
         </View>
       </View>
       <ScrollView
+        ref={scroll}
         contentContainerStyle={styles.content}
         showsVerticalScrollIndicator={false}
         refreshControl={
-          <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={Colors.brand} />
+          <RefreshControl enabled={!savingMode} refreshing={refreshing} onRefresh={onRefresh} tintColor={Colors.brand} />
         }
       >
-        {!hasData ? (
+        {failed ? (
+          <EmptyState icon="alert-circle-outline" title="Couldn’t load Insights" subtitle="Pull down to try again." />
+        ) : !aggregateData ? (
+          <ActivityIndicator style={styles.overview} color={Colors.brand} accessibilityLabel="Loading attendance" />
+        ) : !subjectData.length ? (
           <EmptyState
             icon="stats-chart-outline"
             title="No attendance yet"
@@ -147,7 +156,7 @@ export default function InsightsScreen() {
                       { label: 'Missed', value: overall.totalHeld - overall.totalAttended },
                     ].map(stat => (
                       <View style={styles.stat} key={stat.label}>
-                        <Text style={styles.value}>{stat.value}</Text>
+                        <Text style={styles.value} numberOfLines={1} adjustsFontSizeToFit>{stat.value}</Text>
                         <Text style={styles.caption}>{stat.label}</Text>
                       </View>
                     ))}
@@ -205,8 +214,11 @@ const styles = StyleSheet.create({
   selectedLabel: { color: Colors.dark.bg },
   content: { paddingHorizontal: 20, paddingBottom: 32 },
   overview: { alignItems: 'center', paddingVertical: 14 },
-  stats: { flexDirection: 'row', marginTop: 18, marginBottom: 6 },
-  stat: { flex: 1, alignItems: 'center', gap: 3 },
+  stats: { flexDirection: 'row', gap: 8, marginTop: 16 },
+  stat: {
+    flex: 1, alignItems: 'center', gap: 3, backgroundColor: Colors.dark.bgCard,
+    borderRadius: 16, paddingVertical: 12, borderWidth: 1, borderColor: Colors.dark.border,
+  },
   value: { fontWeight: '700', fontSize: 26, letterSpacing: -1, color: Colors.dark.text },
   caption: { fontSize: 13, color: Colors.dark.textSecondary },
   meter: {

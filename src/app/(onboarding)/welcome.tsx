@@ -3,7 +3,6 @@ import { ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-nati
 import { useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Ionicons from '@expo/vector-icons/Ionicons';
-import Animated, { FadeInUp, ReduceMotion } from 'react-native-reanimated';
 import Svg, { G, Path } from 'react-native-svg';
 import { Logo } from '@/components/Logo';
 import { Colors } from '@/theme/colors';
@@ -20,10 +19,7 @@ const numeral = [
 
 function CoverArt() {
   return (
-    <Animated.View
-      entering={FadeInUp.duration(550).reduceMotion(ReduceMotion.System)}
-      style={styles.art}
-    >
+    <View style={styles.art}>
       <Svg width="100%" height="100%" viewBox="0 0 380 305">
         <G transform="translate(46 35) rotate(-6 160 100) skewX(-7)">
           {Array.from({ length: 14 }, (_, i) => (
@@ -40,7 +36,7 @@ function CoverArt() {
           <Path d={numeral} fill={Colors.brand} />
         </G>
       </Svg>
-    </Animated.View>
+    </View>
   );
 }
 
@@ -78,7 +74,7 @@ export default function WelcomeScreen() {
           <Ionicons name="arrow-forward" size={24} color={Colors.dark.bg} />
         </TouchableOpacity>
         <View style={styles.privacy}>
-          <Ionicons name="lock-closed-outline" size={15} color={Colors.dark.textMuted} />
+          <Ionicons name="lock-closed-outline" size={15} color={Colors.dark.textSecondary} />
           <Text style={styles.note}>Your data stays on this device</Text>
         </View>
       </View>
@@ -92,7 +88,7 @@ const styles = StyleSheet.create({
     flexGrow: 1, justifyContent: 'space-between', width: '100%', maxWidth: 540,
     alignSelf: 'center', paddingHorizontal: 24, gap: 22,
   },
-  wordmark: { flexDirection: 'row', alignItems: 'center', gap: 6, marginLeft: -8 },
+  wordmark: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   name: { fontWeight: '700', letterSpacing: -0.8, fontSize: 21, color: Colors.dark.text },
   art: { width: '100%', aspectRatio: 380 / 305, alignSelf: 'center' },
   title: { color: Colors.dark.text, fontSize: 51, lineHeight: 54, fontWeight: '800', letterSpacing: -2.8 },
@@ -105,5 +101,5 @@ const styles = StyleSheet.create({
   },
   ctaText: { fontSize: 17, fontWeight: '700', color: Colors.dark.bg, flexShrink: 1 },
   privacy: { flexDirection: 'row', justifyContent: 'center', alignItems: 'center', gap: 6, marginTop: 18 },
-  note: { color: Colors.dark.textMuted, fontSize: 13, flexShrink: 1 },
+  note: { color: Colors.dark.textSecondary, fontSize: 13, flexShrink: 1 },
 });

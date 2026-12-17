@@ -22,7 +22,7 @@ export const Colors = {
     borderLight: '#202023',
     text: '#FAF7F0',
     textSecondary: '#C2C0BC',
-    textMuted: '#A19FA1',
+    textMuted: '#B2B0B2',
     overlay: 'rgba(0, 0, 0, 0.6)',
   },
 
