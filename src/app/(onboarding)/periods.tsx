@@ -9,12 +9,11 @@ import {
   Text,
   TouchableOpacity,
   StyleSheet,
-  ScrollView,
   TextInput,
   Alert,
 } from 'react-native';
 import { useRouter } from 'expo-router';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { SetupStep } from '@/components/SetupStep';
 import { useSQLiteContext } from 'expo-sqlite';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import * as Haptics from 'expo-haptics';
@@ -39,7 +38,6 @@ const DEFAULT_TIMINGS: PeriodEntry[] = [
 
 export default function PeriodsScreen() {
   const router = useRouter();
-  const insets = useSafeAreaInsets();
   const db = useSQLiteContext();
   const [periods, setPeriods] = useState<PeriodEntry[]>(DEFAULT_TIMINGS);
 
@@ -81,104 +79,59 @@ export default function PeriodsScreen() {
   };
 
   return (
-    <View style={[styles.container, { paddingTop: Math.max(insets.top, 20) + Spacing['2xl'] }]}>
-      <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
-        <Text style={styles.stepLabel}>STEP 3 OF 4</Text>
-        <Text style={styles.title}>Period Timings</Text>
-        <Text style={styles.subtitle}>
-          Set the start and end times for each period. We've pre-filled common JNTUH timings.
-        </Text>
-
-        {periods.map((period, index) => (
-          <View key={index} style={styles.periodRow}>
-            <View style={styles.periodBadge}>
-              <Text style={styles.periodBadgeText}>P{period.period_num}</Text>
-            </View>
-
-            <View style={styles.timeInputs}>
-              <TextInput
-                style={styles.timeInput}
-                value={period.start_time}
-                onChangeText={(v) => handleTimeChange(index, 'start_time', v)}
-                placeholder="09:00"
-                placeholderTextColor={Colors.dark.textMuted}
-                keyboardType="numeric"
-                maxLength={5}
-              />
-              <Text style={styles.timeSeparator}>to</Text>
-              <TextInput
-                style={styles.timeInput}
-                value={period.end_time}
-                onChangeText={(v) => handleTimeChange(index, 'end_time', v)}
-                placeholder="09:50"
-                placeholderTextColor={Colors.dark.textMuted}
-                keyboardType="numeric"
-                maxLength={5}
-              />
-            </View>
-
-            <TouchableOpacity
-              style={styles.removeButton}
-              onPress={() => handleRemovePeriod(index)}
-              hitSlop={8}
-            >
-              <Ionicons name="close-circle" size={20} color={Colors.dark.textMuted} />
-            </TouchableOpacity>
+    <SetupStep
+      step={3}
+      title="Class times"
+      description="Use 24-hour time. Adjust the suggested periods to match your day."
+      onContinue={handleContinue}
+    >
+      {periods.map((period, index) => (
+        <View key={index} style={styles.periodRow}>
+          <View style={styles.periodBadge}>
+            <Text style={styles.periodBadgeText}>P{period.period_num}</Text>
           </View>
-        ))}
 
-        <TouchableOpacity style={styles.addButton} onPress={handleAddPeriod}>
-          <Ionicons name="add-circle-outline" size={20} color={Colors.amber} />
-          <Text style={styles.addButtonText}>Add Period</Text>
-        </TouchableOpacity>
-      </ScrollView>
+          <View style={styles.timeInputs}>
+            <TextInput
+              style={styles.timeInput}
+              value={period.start_time}
+              onChangeText={(v) => handleTimeChange(index, 'start_time', v)}
+              placeholder="09:00"
+              placeholderTextColor={Colors.dark.textMuted}
+              keyboardType="numeric"
+              maxLength={5}
+            />
+            <Text style={styles.timeSeparator}>to</Text>
+            <TextInput
+              style={styles.timeInput}
+              value={period.end_time}
+              onChangeText={(v) => handleTimeChange(index, 'end_time', v)}
+              placeholder="09:50"
+              placeholderTextColor={Colors.dark.textMuted}
+              keyboardType="numeric"
+              maxLength={5}
+            />
+          </View>
 
-      <View style={[styles.footer, { paddingBottom: Math.max(insets.bottom, Spacing.xl) + Spacing.lg }]}>
-        <TouchableOpacity style={styles.backButton} onPress={() => router.back()}>
-          <Ionicons name="arrow-back" size={20} color={Colors.dark.textSecondary} />
-          <Text style={styles.backText}>Back</Text>
-        </TouchableOpacity>
+          <TouchableOpacity
+            style={styles.removeButton}
+            onPress={() => handleRemovePeriod(index)}
+            hitSlop={8}
+          >
+            <Ionicons name="close-circle" size={20} color={Colors.dark.textMuted} />
+          </TouchableOpacity>
+        </View>
+      ))}
 
-        <TouchableOpacity style={styles.ctaButton} onPress={handleContinue} activeOpacity={0.8}>
-          <Text style={styles.ctaText}>Continue</Text>
-          <Ionicons name="arrow-forward" size={20} color="#fff" />
-        </TouchableOpacity>
-      </View>
-    </View>
+      <TouchableOpacity style={styles.addButton} onPress={handleAddPeriod}>
+        <Ionicons name="add-circle-outline" size={20} color={Colors.amber} />
+        <Text style={styles.addButtonText}>Add Period</Text>
+      </TouchableOpacity>
+    </SetupStep>
   );
 }
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: Colors.dark.bg,
-  },
-  scroll: {
-    flex: 1,
-  },
-  scrollContent: {
-    paddingHorizontal: Spacing['2xl'],
-    paddingBottom: Spacing['2xl'],
-  },
-  stepLabel: {
-    fontSize: Typography.size.xs,
-    fontWeight: Typography.weight.semibold,
-    color: Colors.rose,
-    letterSpacing: Typography.letterSpacing.widest,
-    marginBottom: Spacing.sm,
-  },
-  title: {
-    fontSize: Typography.size['2xl'],
-    fontWeight: Typography.weight.bold,
-    color: Colors.dark.text,
-    marginBottom: Spacing.sm,
-  },
-  subtitle: {
-    fontSize: Typography.size.base,
-    color: Colors.dark.textSecondary,
-    lineHeight: Typography.size.base * Typography.lineHeight.relaxed,
-    marginBottom: Spacing.xl,
-  },
   periodRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -207,11 +160,12 @@ const styles = StyleSheet.create({
     gap: Spacing.sm,
   },
   timeInput: {
+    minHeight: 48,
     flex: 1,
     backgroundColor: Colors.dark.bgCard,
     borderRadius: BorderRadius.sm,
     paddingVertical: Spacing.sm,
-    paddingHorizontal: Spacing.md,
+    paddingHorizontal: Spacing.xs,
     fontSize: Typography.size.base,
     color: Colors.dark.text,
     textAlign: 'center',
@@ -242,36 +196,5 @@ const styles = StyleSheet.create({
     fontSize: Typography.size.sm,
     fontWeight: Typography.weight.medium,
     color: Colors.amber,
-  },
-  footer: {
-    paddingHorizontal: Spacing['2xl'],
-    paddingBottom: Spacing['4xl'],
-    paddingTop: Spacing.base,
-    gap: Spacing.md,
-  },
-  backButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-    paddingVertical: Spacing.md,
-  },
-  backText: {
-    fontSize: Typography.size.base,
-    color: Colors.dark.textSecondary,
-  },
-  ctaButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8,
-    backgroundColor: Colors.rose,
-    paddingVertical: Spacing.base,
-    borderRadius: BorderRadius.md,
-  },
-  ctaText: {
-    fontSize: Typography.size.md,
-    fontWeight: Typography.weight.semibold,
-    color: '#fff',
   },
 });

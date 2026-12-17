@@ -69,10 +69,10 @@ export default function ManageExamsScreen() {
     <View style={styles.container}>
       {/* Header */}
       <View style={[styles.header, { paddingTop: Math.max(insets.top, 20) + Spacing.sm }]}>
-        <TouchableOpacity onPress={() => router.back()} style={styles.backButton}>
+        <TouchableOpacity accessibilityLabel="Back" accessibilityRole="button" onPress={() => router.back()} style={styles.backButton}>
           <Ionicons name="arrow-back" size={24} color={Colors.dark.text} />
         </TouchableOpacity>
-        <Text style={styles.headerTitle}>Exam Modes</Text>
+        <Text style={styles.headerTitle}>Exam periods</Text>
       </View>
 
       <ScrollView
@@ -83,7 +83,7 @@ export default function ManageExamsScreen() {
         ]}
       >
         <Text style={styles.description}>
-          During an exam phase, attendance tracking is paused so you can focus on studying.
+          Scheduled classes are paused during these dates.
         </Text>
 
         {/* Add New Exam */}
@@ -168,7 +168,7 @@ export default function ManageExamsScreen() {
                 </Text>
               </View>
               <TouchableOpacity onPress={() => handleDelete(exam.id)} hitSlop={8}>
-                <Ionicons name="trash-outline" size={20} color={Colors.rose} />
+                <Ionicons name="trash-outline" size={20} color={Colors.brand} />
               </TouchableOpacity>
             </View>
           ))
@@ -188,15 +188,17 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     paddingBottom: Spacing.base,
     paddingHorizontal: Spacing.xl,
-    backgroundColor: Colors.dark.bgElevated,
-    borderBottomWidth: 1,
-    borderBottomColor: Colors.dark.border,
+    backgroundColor: Colors.dark.bg,
   },
   backButton: {
     marginRight: Spacing.md,
+    width: 44, height: 44, borderRadius: 22,
+    backgroundColor: Colors.dark.bgCard, alignItems: 'center', justifyContent: 'center',
   },
   headerTitle: {
-    fontSize: Typography.size.lg,
+    flexShrink: 1,
+    letterSpacing: -0.8,
+    fontSize: Typography.size.xl,
     fontWeight: Typography.weight.bold,
     color: Colors.dark.text,
   },

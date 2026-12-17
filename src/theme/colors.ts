@@ -1,75 +1,60 @@
-/**
- * The 75 Project — Color Palette
- * Derived from logo.svg gradient: #E11D48 (Rose) → #F59E0B (Amber)
- * Dark stone: #1C1917
- */
-
+/** Warm paper, graphite and signal orange. */
 export const Colors = {
-  // === Brand (from logo.svg) ===
-  rose: '#E11D48',
-  roseLight: '#FB7185',
-  roseDark: '#BE123C',
-  amber: '#F59E0B',
-  amberLight: '#FCD34D',
-  amberDark: '#D97706',
-  stone: '#1C1917',
+  brand: '#FF7043',
+  brandWash: 'rgba(255, 112, 67, 0.10)',
+  amber: '#FFC27A',
+  accent: '#9ADBD1',
 
-  // === Primary Accent (electric teal — complementary to rose/amber) ===
-  accent: '#14B8A6',
-  accentLight: '#5EEAD4',
-  accentDark: '#0D9488',
-
-  // === Semantic (red reserved for severe warnings only — SRS §6) ===
-  success: '#22C55E',
-  successBg: 'rgba(34, 197, 94, 0.12)',
-  warning: '#F59E0B',
-  warningBg: 'rgba(245, 158, 11, 0.12)',
-  danger: '#EF4444',
-  dangerBg: 'rgba(239, 68, 68, 0.12)',
+  success: '#9DE5BA',
+  successBg: 'rgba(157, 229, 186, 0.12)',
+  warning: '#FFC27A',
+  warningBg: 'rgba(255, 194, 122, 0.12)',
+  danger: '#FF877E',
+  dangerBg: 'rgba(255, 135, 126, 0.12)',
 
   // === Dark Theme (primary) ===
   dark: {
-    bg: '#0C0A09',
-    bgElevated: '#1C1917',
-    bgCard: '#292524',
-    bgCardHover: '#44403C',
-    border: '#44403C',
-    borderLight: '#292524',
-    text: '#FAFAF9',
-    textSecondary: '#A8A29E',
-    textMuted: '#78716C',
+    bg: '#111112',
+    bgElevated: '#19191B',
+    bgCard: '#202023',
+    bgCardHover: '#353538',
+    border: '#353538',
+    borderLight: '#202023',
+    text: '#FAF7F0',
+    textSecondary: '#C2C0BC',
+    textMuted: '#A19FA1',
     overlay: 'rgba(0, 0, 0, 0.6)',
   },
 
   // === Light Theme (future-proofing) ===
   light: {
-    bg: '#FAFAF9',
+    bg: '#FAF7F0',
     bgElevated: '#F5F5F4',
     bgCard: '#FFFFFF',
     bgCardHover: '#F5F5F4',
     border: '#E7E5E4',
     borderLight: '#F5F5F4',
-    text: '#1C1917',
+    text: '#19191B',
     textSecondary: '#57534E',
-    textMuted: '#A8A29E',
+    textMuted: '#C2C0BC',
     overlay: 'rgba(0, 0, 0, 0.3)',
   },
 
   // === Status card backgrounds ===
   present: {
-    bg: 'rgba(34, 197, 94, 0.08)',
-    border: 'rgba(34, 197, 94, 0.3)',
-    text: '#4ADE80',
+    bg: 'rgba(157, 229, 186, 0.08)',
+    border: 'rgba(157, 229, 186, 0.3)',
+    text: '#9DE5BA',
   },
   absent: {
-    bg: 'rgba(239, 68, 68, 0.08)',
-    border: 'rgba(239, 68, 68, 0.3)',
-    text: '#F87171',
+    bg: 'rgba(255, 135, 126, 0.08)',
+    border: 'rgba(255, 135, 126, 0.3)',
+    text: '#FF877E',
   },
   cancelled: {
     bg: 'rgba(168, 162, 158, 0.08)',
     border: 'rgba(168, 162, 158, 0.3)',
-    text: '#A8A29E',
+    text: '#C2C0BC',
   },
 } as const;
 

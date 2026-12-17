@@ -147,7 +147,7 @@ export function JsonPasteModal({ visible, onClose, onImport }: JsonPasteModalPro
             onPress={handleImport}
             disabled={!jsonText.trim()}
           >
-            <Ionicons name="download-outline" size={20} color="#fff" />
+            <Ionicons name="download-outline" size={20} color={Colors.dark.bg} />
             <Text style={styles.importButtonText}>Import Timetable</Text>
           </TouchableOpacity>
         </View>
@@ -193,7 +193,7 @@ const styles = StyleSheet.create({
     width: 28,
     height: 28,
     borderRadius: 14,
-    backgroundColor: Colors.rose,
+    backgroundColor: Colors.brand,
     alignItems: 'center',
     justifyContent: 'center',
     marginRight: Spacing.md,
@@ -201,7 +201,7 @@ const styles = StyleSheet.create({
   stepBadgeText: {
     fontSize: Typography.size.sm,
     fontWeight: Typography.weight.bold,
-    color: '#fff',
+    color: Colors.dark.bg,
   },
   stepTitle: {
     fontSize: Typography.size.md,
@@ -268,7 +268,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
-    backgroundColor: Colors.rose,
+    backgroundColor: Colors.brand,
     paddingVertical: Spacing.base,
     borderRadius: BorderRadius.md,
   },
@@ -278,6 +278,6 @@ const styles = StyleSheet.create({
   importButtonText: {
     fontSize: Typography.size.md,
     fontWeight: Typography.weight.semibold,
-    color: '#fff',
+    color: Colors.dark.bg,
   },
 });

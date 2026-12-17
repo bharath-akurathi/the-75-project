@@ -33,10 +33,9 @@ import {
   importTimetableData,
   SlotConflictError,
   resetAllData,
-  getAllPeriodTimings,
   setSemesterEnd as setSemesterEndDB,
 } from '@/database/queries';
-import type { Subject, TimetableSlotWithSubject, UserPreferences, PeriodTiming } from '@/database/queries';
+import type { Subject, TimetableSlotWithSubject, UserPreferences } from '@/database/queries';
 import { JsonPasteModal } from '@/components/JsonPasteModal';
 import { validateTimetableJson } from '@/utils/jsonValidator';
 import { formatDate, formatDateDisplay, parseDate } from '@/utils/dateHelpers';
@@ -53,7 +52,6 @@ export default function SettingsScreen() {
   const [prefs, setPrefs] = useState<UserPreferences | null>(null);
   const [subjects, setSubjects] = useState<Subject[]>([]);
   const [slots, setSlots] = useState<TimetableSlotWithSubject[]>([]);
-  const [timings, setTimings] = useState<PeriodTiming[]>([]);
   const [showJsonModal, setShowJsonModal] = useState(false);
   const [showDatePicker, setShowDatePicker] = useState(false);
   const router = useRouter();
@@ -75,11 +73,9 @@ export default function SettingsScreen() {
     const p = await getPreferences(db);
     const s = await getAllSubjects(db);
     const sl = await getActiveSlots(db);
-    const t = await getAllPeriodTimings(db);
     setPrefs(p);
     setSubjects(s);
     setSlots(sl);
-    setTimings(t);
   }, [db]);
 
   useFocusEffect(
@@ -388,12 +384,9 @@ export default function SettingsScreen() {
 
   return (
     <View style={styles.container}>
-      <View style={[styles.header, { paddingTop: Math.max(insets.top, 20) + Spacing.sm }]}>
-        <View style={styles.headerRow}>
-          <Logo size={28} />
-          <Text style={styles.headerTitle}>Settings</Text>
-        </View>
-      </View>
+      <Text accessibilityRole="header" style={[styles.headerTitle, { paddingTop: insets.top + 16 }]}>
+        Settings<Text style={{ color: Colors.brand }}>.</Text>
+      </Text>
 
       <ScrollView
         style={styles.content}
@@ -401,31 +394,21 @@ export default function SettingsScreen() {
         showsVerticalScrollIndicator={false}
       >
         {/* Calculation Mode */}
-        <Text style={styles.sectionLabel}>CALCULATION MODE</Text>
+        <Text style={styles.sectionLabel}>ATTENDANCE</Text>
         <TouchableOpacity style={styles.settingCard} onPress={handleModeToggle}>
           <View style={styles.settingInfo}>
-            <Ionicons name="swap-horizontal-outline" size={20} color={Colors.amber} />
+            <Ionicons name="stats-chart-outline" size={20} color={Colors.amber} />
             <View style={styles.settingTextContainer}>
               <Text style={styles.settingTitle}>
                 {prefs?.calculation_mode === 'aggregate' ? 'Aggregate' : 'Per Subject'}
               </Text>
-              <Text style={styles.settingSubtitle}>Tap to switch mode</Text>
+              <Text style={styles.settingSubtitle}>Switch how attendance is calculated</Text>
             </View>
           </View>
-          <View style={[styles.modeBadge, {
-            backgroundColor: prefs?.calculation_mode === 'aggregate'
-              ? 'rgba(245, 158, 11, 0.15)' : 'rgba(225, 29, 72, 0.15)',
-          }]}>
-            <Text style={[styles.modeBadgeText, {
-              color: prefs?.calculation_mode === 'aggregate' ? Colors.amber : Colors.rose,
-            }]}>
-              {prefs?.calculation_mode === 'aggregate' ? 'AGG' : 'SUB'}
-            </Text>
-          </View>
+          <Ionicons name="swap-horizontal" size={21} color={Colors.brand} />
         </TouchableOpacity>
 
         {/* Semester Start */}
-        <Text style={styles.sectionLabel}>SEMESTER START</Text>
         <TouchableOpacity
           style={styles.settingCard}
           onPress={() => setShowDatePicker(!showDatePicker)}
@@ -438,7 +421,7 @@ export default function SettingsScreen() {
                   ? formatDateDisplay(parseDate(prefs.semester_start))
                   : 'Not set'}
               </Text>
-              <Text style={styles.settingSubtitle}>Tap to change</Text>
+              <Text style={styles.settingSubtitle}>Semester start</Text>
             </View>
           </View>
           <Ionicons name="chevron-forward" size={18} color={Colors.dark.textMuted} />
@@ -461,20 +444,19 @@ export default function SettingsScreen() {
         )}
 
         {/* Semester End */}
-        <Text style={styles.sectionLabel}>SEMESTER END</Text>
         <TouchableOpacity
           style={styles.settingCard}
           onPress={() => setShowEndPicker(!showEndPicker)}
         >
           <View style={styles.settingInfo}>
-            <Ionicons name="calendar-outline" size={20} color={Colors.rose} />
+            <Ionicons name="calendar-outline" size={20} color={Colors.brand} />
             <View style={styles.settingTextContainer}>
               <Text style={styles.settingTitle}>
                 {prefs?.semester_end
                   ? formatDateDisplay(parseDate(prefs.semester_end))
                   : 'Not set'}
               </Text>
-              <Text style={styles.settingSubtitle}>Tap to change</Text>
+              <Text style={styles.settingSubtitle}>Semester end</Text>
             </View>
           </View>
           <Ionicons name="chevron-forward" size={18} color={Colors.dark.textMuted} />
@@ -497,7 +479,7 @@ export default function SettingsScreen() {
         )}
 
         {/* Navigation Section */}
-        <Text style={styles.sectionLabel}>CONFIGURATION</Text>
+        <Text style={styles.sectionLabel}>MANAGEMENT</Text>
         
         <TouchableOpacity
           style={styles.settingCard}
@@ -518,10 +500,10 @@ export default function SettingsScreen() {
           onPress={() => router.push('/manage-subjects')}
         >
           <View style={styles.settingInfo}>
-            <Ionicons name="book-outline" size={20} color={Colors.rose} />
+            <Ionicons name="book-outline" size={20} color={Colors.brand} />
             <View style={styles.settingTextContainer}>
               <Text style={styles.settingTitle}>Manage Subjects</Text>
-              <Text style={styles.settingSubtitle}>Edit subjects & tweak manual classes</Text>
+              <Text style={styles.settingSubtitle}>Edit class counts and view history</Text>
             </View>
           </View>
           <Ionicons name="chevron-forward" size={18} color={Colors.dark.textMuted} />
@@ -531,7 +513,7 @@ export default function SettingsScreen() {
         <Text style={styles.sectionLabel}>TIMETABLE ({slots.length} slots)</Text>
 
         <View style={styles.scopeRow}>
-          <Text style={styles.scopeLabel}>Apply new additions:</Text>
+          <Text style={styles.scopeLabel}>Apply changes to</Text>
           <View style={styles.scopePills}>
             <TouchableOpacity
               style={[styles.dayChip, scheduleEditScope === 'prospective' && styles.dayChipActive]}
@@ -569,15 +551,23 @@ export default function SettingsScreen() {
           onPress={() => setShowJsonModal(true)}
         >
           <Ionicons name="sparkles" size={18} color={Colors.amber} />
-          <Text style={styles.importButtonText}>Import from AI</Text>
+          <Text style={styles.importButtonText}>Import timetable JSON</Text>
         </TouchableOpacity>
 
         <TouchableOpacity
-          style={[styles.importButton, { borderColor: Colors.rose }]}
-          onPress={() => setShowAddSlot(!showAddSlot)}
+          style={[styles.importButton, { borderColor: Colors.brand }]}
+          onPress={() => {
+            if (subjects.length === 0) {
+              router.push('/manage-subjects');
+              return;
+            }
+            setShowAddSlot(!showAddSlot);
+          }}
         >
-          <Ionicons name="add-circle-outline" size={18} color={Colors.rose} />
-          <Text style={[styles.importButtonText, { color: Colors.rose }]}>Add Slot Manually</Text>
+          <Ionicons name="add-circle-outline" size={18} color={Colors.brand} />
+          <Text style={[styles.importButtonText, { color: Colors.brand }]}>
+            {subjects.length === 0 ? 'Add a subject first' : showAddSlot ? 'Close manual entry' : 'Add a class'}
+          </Text>
         </TouchableOpacity>
 
         {showAddSlot && subjects.length > 0 && (
@@ -758,28 +748,15 @@ const styles = StyleSheet.create({
     flex: 1,
     backgroundColor: Colors.dark.bg,
   },
-  header: {
-    paddingBottom: Spacing.base,
-    paddingHorizontal: Spacing.xl,
-    backgroundColor: Colors.dark.bgElevated,
-    borderBottomWidth: 1,
-    borderBottomColor: Colors.dark.border,
-  },
-  headerRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: Spacing.md,
-  },
   headerTitle: {
-    fontSize: Typography.size.lg,
-    fontWeight: Typography.weight.bold,
-    color: Colors.dark.text,
+    paddingHorizontal: 20, paddingBottom: 12,
+    color: Colors.dark.text, fontSize: 42, fontWeight: '800', letterSpacing: -2,
   },
   content: {
     flex: 1,
   },
   contentInner: {
-    padding: Spacing.xl,
+    paddingHorizontal: Spacing.lg,
   },
   scheduleContainer: {
     marginTop: Spacing.xs,
@@ -788,7 +765,7 @@ const styles = StyleSheet.create({
   sectionLabel: {
     fontSize: Typography.size.xs,
     fontWeight: Typography.weight.bold,
-    color: Colors.dark.textMuted,
+    color: Colors.brand,
     letterSpacing: Typography.letterSpacing.widest,
     marginBottom: Spacing.md,
     marginTop: Spacing.xl,
@@ -814,24 +791,14 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   settingTitle: {
-    fontSize: Typography.size.base,
-    fontWeight: Typography.weight.medium,
+    fontSize: Typography.size.md,
+    fontWeight: Typography.weight.semibold,
     color: Colors.dark.text,
   },
   settingSubtitle: {
     fontSize: Typography.size.xs,
     color: Colors.dark.textMuted,
     marginTop: 1,
-  },
-  modeBadge: {
-    paddingVertical: 4,
-    paddingHorizontal: 10,
-    borderRadius: BorderRadius.sm,
-  },
-  modeBadgeText: {
-    fontSize: Typography.size.xs,
-    fontWeight: Typography.weight.bold,
-    letterSpacing: Typography.letterSpacing.wide,
   },
   pickerContainer: {
     backgroundColor: Colors.dark.bgCard,
@@ -951,21 +918,21 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
   },
   dayChip: {
-    paddingVertical: 6,
+    paddingVertical: 12,
     paddingHorizontal: Spacing.md,
     borderRadius: BorderRadius.sm,
     backgroundColor: Colors.dark.bgElevated,
     marginRight: Spacing.sm,
   },
   dayChipActive: {
-    backgroundColor: Colors.rose,
+    backgroundColor: Colors.brand,
   },
   dayChipText: {
     fontSize: Typography.size.xs,
     color: Colors.dark.textSecondary,
   },
   dayChipTextActive: {
-    color: '#fff',
+    color: Colors.dark.bg,
     fontWeight: Typography.weight.semibold,
   },
   slotInput: {
@@ -982,7 +949,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
   },
   subjectChip: {
-    paddingVertical: 6,
+    paddingVertical: 12,
     paddingHorizontal: Spacing.md,
     borderRadius: BorderRadius.sm,
     backgroundColor: Colors.dark.bgElevated,
@@ -996,11 +963,11 @@ const styles = StyleSheet.create({
     color: Colors.dark.textSecondary,
   },
   subjectChipTextActive: {
-    color: '#fff',
+    color: Colors.dark.bg,
     fontWeight: Typography.weight.semibold,
   },
   addSlotButton: {
-    backgroundColor: Colors.rose,
+    backgroundColor: Colors.brand,
     paddingVertical: Spacing.md,
     borderRadius: BorderRadius.sm,
     alignItems: 'center',
@@ -1008,7 +975,7 @@ const styles = StyleSheet.create({
   addSlotButtonText: {
     fontSize: Typography.size.sm,
     fontWeight: Typography.weight.semibold,
-    color: '#fff',
+    color: Colors.dark.bg,
   },
   timetableDay: {
     marginBottom: Spacing.base,
@@ -1039,7 +1006,7 @@ const styles = StyleSheet.create({
   timetableSlotPeriod: {
     fontSize: Typography.size.xs,
     fontWeight: Typography.weight.bold,
-    color: Colors.rose,
+    color: Colors.brand,
     minWidth: 38,
   },
   resolveButton: {
@@ -1056,9 +1023,7 @@ const styles = StyleSheet.create({
     color: Colors.amber,
   },
   scopeRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
+    alignItems: 'flex-start',
     marginBottom: Spacing.sm,
     gap: Spacing.sm,
   },
@@ -1068,6 +1033,7 @@ const styles = StyleSheet.create({
   },
   scopePills: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
     gap: Spacing.xs,
   },
   conflictBanner: {

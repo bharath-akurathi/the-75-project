@@ -9,12 +9,11 @@ import {
   Text,
   TouchableOpacity,
   StyleSheet,
-  ScrollView,
   TextInput,
   Alert,
 } from 'react-native';
 import { useRouter } from 'expo-router';
-import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { SetupStep } from '@/components/SetupStep';
 import { useSQLiteContext } from 'expo-sqlite';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import * as Haptics from 'expo-haptics';
@@ -37,7 +36,6 @@ const DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'
 
 export default function TimetableScreen() {
   const router = useRouter();
-  const insets = useSafeAreaInsets();
   const db = useSQLiteContext();
   const [showJsonModal, setShowJsonModal] = useState(false);
   const [subjects, setSubjects] = useState<Subject[]>([]);
@@ -203,168 +201,124 @@ export default function TimetableScreen() {
   }
 
   return (
-    <View style={[styles.container, { paddingTop: Math.max(insets.top, 20) + Spacing['2xl'] }]}>
-      <ScrollView style={styles.scroll} contentContainerStyle={styles.scrollContent} showsVerticalScrollIndicator={false}>
-        <Text style={styles.stepLabel}>STEP 4 OF 4</Text>
-        <Text style={styles.title}>Your Timetable</Text>
-        <Text style={styles.subtitle}>
-          Import from an AI or add classes manually.
-        </Text>
-
-        {/* Import Options */}
-        <View style={styles.optionsRow}>
-          <TouchableOpacity
-            style={styles.optionButton}
-            onPress={() => setShowJsonModal(true)}
-          >
-            <Ionicons name="sparkles" size={22} color={Colors.amber} />
-            <Text style={styles.optionButtonTitle}>AI Import</Text>
-            <Text style={styles.optionButtonSub}>Paste JSON</Text>
-          </TouchableOpacity>
-
-          <TouchableOpacity
-            style={[styles.optionButton, showManual && styles.optionButtonActive]}
-            onPress={() => setShowManual(!showManual)}
-          >
-            <Ionicons name="create-outline" size={22} color={Colors.rose} />
-            <Text style={styles.optionButtonTitle}>Manual</Text>
-            <Text style={styles.optionButtonSub}>Add one-by-one</Text>
-          </TouchableOpacity>
-        </View>
-
-        {/* Manual Entry Form */}
-        {showManual && (
-          <View style={styles.manualForm}>
-            {/* Day Selector */}
-            <TouchableOpacity
-              style={styles.daySelector}
-              onPress={() => setShowDayPicker(!showDayPicker)}
-            >
-              <Text style={styles.daySelectorLabel}>Day</Text>
-              <View style={styles.daySelectorValue}>
-                <Text style={styles.daySelectorText}>{newDay}</Text>
-                <Ionicons name="chevron-down" size={16} color={Colors.dark.textMuted} />
-              </View>
-            </TouchableOpacity>
-
-            {showDayPicker && (
-              <View style={styles.dayPickerContainer}>
-                {DAYS.map((day) => (
-                  <TouchableOpacity
-                    key={day}
-                    style={[styles.dayOption, newDay === day && styles.dayOptionActive]}
-                    onPress={() => { setNewDay(day); setShowDayPicker(false); }}
-                  >
-                    <Text style={[styles.dayOptionText, newDay === day && styles.dayOptionTextActive]}>
-                      {day}
-                    </Text>
-                  </TouchableOpacity>
-                ))}
-              </View>
-            )}
-
-            <View style={styles.inputRow}>
-              <TextInput
-                style={[styles.input, { flex: 0.3 }]}
-                value={newPeriod}
-                onChangeText={setNewPeriod}
-                placeholder="Period #"
-                placeholderTextColor={Colors.dark.textMuted}
-                keyboardType="numeric"
-              />
-              <TextInput
-                style={[styles.input, { flex: 0.7 }]}
-                value={newSubject}
-                onChangeText={setNewSubject}
-                placeholder="Subject Name"
-                placeholderTextColor={Colors.dark.textMuted}
-              />
-            </View>
-
-            <TouchableOpacity style={styles.addButton} onPress={handleManualAdd}>
-              <Ionicons name="add" size={18} color="#fff" />
-              <Text style={styles.addButtonText}>Add Slot</Text>
-            </TouchableOpacity>
-          </View>
-        )}
-
-        {/* Current Timetable Preview */}
-        {slots.length > 0 && (
-          <View style={styles.previewSection}>
-            <Text style={styles.previewTitle}>
-              {slots.length} class{slots.length !== 1 ? 'es' : ''} added
-            </Text>
-
-            {DAYS.filter(d => slotsByDay[d]).map((day) => (
-              <View key={day} style={styles.dayGroup}>
-                <Text style={styles.dayLabel}>{day}</Text>
-                <View style={styles.daySlots}>
-                  {slotsByDay[day]
-                    .sort((a, b) => a.period_num - b.period_num)
-                    .map((slot) => (
-                      <View key={slot.id} style={styles.slotChip}>
-                        <Text style={styles.slotChipPeriod}>P{slot.period_num}</Text>
-                        <Text style={styles.slotChipName} numberOfLines={1}>{slot.subject_name}</Text>
-                      </View>
-                    ))}
-                </View>
-              </View>
-            ))}
-          </View>
-        )}
-      </ScrollView>
-
-      <View style={[styles.footer, { paddingBottom: Math.max(insets.bottom, Spacing.xl) + Spacing.lg }]}>
-        <TouchableOpacity style={styles.backButton} onPress={() => router.back()}>
-          <Ionicons name="arrow-back" size={20} color={Colors.dark.textSecondary} />
-          <Text style={styles.backText}>Back</Text>
+    <SetupStep
+      step={4}
+      title="Weekly schedule"
+      description="Paste a timetable as JSON or add each class yourself."
+      onContinue={handleContinue}
+    >
+      {/* Import Options */}
+      <View style={styles.optionsRow}>
+        <TouchableOpacity
+          style={styles.optionButton}
+          onPress={() => setShowJsonModal(true)}
+        >
+          <Ionicons name="sparkles" size={22} color={Colors.amber} />
+          <Text style={styles.optionButtonTitle}>AI Import</Text>
+          <Text style={styles.optionButtonSub}>Paste JSON</Text>
         </TouchableOpacity>
 
-        <TouchableOpacity style={styles.ctaButton} onPress={handleContinue} activeOpacity={0.8}>
-          <Text style={styles.ctaText}>Finish Setup</Text>
-          <Ionicons name="checkmark" size={20} color="#fff" />
+        <TouchableOpacity
+          style={[styles.optionButton, showManual && styles.optionButtonActive]}
+          onPress={() => setShowManual(!showManual)}
+        >
+          <Ionicons name="create-outline" size={22} color={Colors.brand} />
+          <Text style={styles.optionButtonTitle}>Manual</Text>
+          <Text style={styles.optionButtonSub}>Add one-by-one</Text>
         </TouchableOpacity>
       </View>
+
+      {/* Manual Entry Form */}
+      {showManual && (
+        <View style={styles.manualForm}>
+          {/* Day Selector */}
+          <TouchableOpacity
+            style={styles.daySelector}
+            onPress={() => setShowDayPicker(!showDayPicker)}
+          >
+            <Text style={styles.daySelectorLabel}>Day</Text>
+            <View style={styles.daySelectorValue}>
+              <Text style={styles.daySelectorText}>{newDay}</Text>
+              <Ionicons name="chevron-down" size={16} color={Colors.dark.textMuted} />
+            </View>
+          </TouchableOpacity>
+
+          {showDayPicker && (
+            <View style={styles.dayPickerContainer}>
+              {DAYS.map((day) => (
+                <TouchableOpacity
+                  key={day}
+                  style={[styles.dayOption, newDay === day && styles.dayOptionActive]}
+                  onPress={() => { setNewDay(day); setShowDayPicker(false); }}
+                >
+                  <Text style={[styles.dayOptionText, newDay === day && styles.dayOptionTextActive]}>
+                    {day}
+                  </Text>
+                </TouchableOpacity>
+              ))}
+            </View>
+          )}
+
+          <View style={styles.inputRow}>
+            <TextInput
+              style={[styles.input, { flex: 0.3 }]}
+              value={newPeriod}
+              onChangeText={setNewPeriod}
+              placeholder="Period #"
+              placeholderTextColor={Colors.dark.textMuted}
+              keyboardType="numeric"
+            />
+            <TextInput
+              style={[styles.input, { flex: 0.7 }]}
+              value={newSubject}
+              onChangeText={setNewSubject}
+              placeholder="Subject Name"
+              placeholderTextColor={Colors.dark.textMuted}
+            />
+          </View>
+
+          <TouchableOpacity style={styles.addButton} onPress={handleManualAdd}>
+            <Ionicons name="add" size={18} color={Colors.dark.bg} />
+            <Text style={styles.addButtonText}>Add Slot</Text>
+          </TouchableOpacity>
+        </View>
+      )}
+
+      {/* Current Timetable Preview */}
+      {slots.length > 0 && (
+        <View style={styles.previewSection}>
+          <Text style={styles.previewTitle}>
+            {slots.length} class{slots.length !== 1 ? 'es' : ''} added
+          </Text>
+
+          {DAYS.filter(d => slotsByDay[d]).map((day) => (
+            <View key={day} style={styles.dayGroup}>
+              <Text style={styles.dayLabel}>{day}</Text>
+              <View style={styles.daySlots}>
+                {slotsByDay[day]
+                  .sort((a, b) => a.period_num - b.period_num)
+                  .map((slot) => (
+                    <View key={slot.id} style={styles.slotChip}>
+                      <Text style={styles.slotChipPeriod}>P{slot.period_num}</Text>
+                      <Text style={styles.slotChipName} numberOfLines={1}>{slot.subject_name}</Text>
+                    </View>
+                  ))}
+              </View>
+            </View>
+          ))}
+        </View>
+      )}
 
       <JsonPasteModal
         visible={showJsonModal}
         onClose={() => setShowJsonModal(false)}
         onImport={handleJsonImport}
       />
-    </View>
+    </SetupStep>
   );
 }
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: Colors.dark.bg,
-  },
-  scroll: {
-    flex: 1,
-  },
-  scrollContent: {
-    paddingHorizontal: Spacing['2xl'],
-    paddingBottom: Spacing['2xl'],
-  },
-  stepLabel: {
-    fontSize: Typography.size.xs,
-    fontWeight: Typography.weight.semibold,
-    color: Colors.rose,
-    letterSpacing: Typography.letterSpacing.widest,
-    marginBottom: Spacing.sm,
-  },
-  title: {
-    fontSize: Typography.size['2xl'],
-    fontWeight: Typography.weight.bold,
-    color: Colors.dark.text,
-    marginBottom: Spacing.sm,
-  },
-  subtitle: {
-    fontSize: Typography.size.base,
-    color: Colors.dark.textSecondary,
-    marginBottom: Spacing.xl,
-  },
   optionsRow: {
     flexDirection: 'row',
     gap: Spacing.md,
@@ -381,8 +335,8 @@ const styles = StyleSheet.create({
     borderColor: Colors.dark.border,
   },
   optionButtonActive: {
-    borderColor: Colors.rose,
-    backgroundColor: 'rgba(225, 29, 72, 0.06)',
+    borderColor: Colors.brand,
+    backgroundColor: Colors.brandWash,
   },
   optionButtonTitle: {
     fontSize: Typography.size.base,
@@ -434,14 +388,14 @@ const styles = StyleSheet.create({
     backgroundColor: Colors.dark.bgElevated,
   },
   dayOptionActive: {
-    backgroundColor: Colors.rose,
+    backgroundColor: Colors.brand,
   },
   dayOptionText: {
     fontSize: Typography.size.xs,
     color: Colors.dark.textSecondary,
   },
   dayOptionTextActive: {
-    color: '#fff',
+    color: Colors.dark.bg,
     fontWeight: Typography.weight.semibold,
   },
   inputRow: {
@@ -471,7 +425,7 @@ const styles = StyleSheet.create({
   addButtonText: {
     fontSize: Typography.size.sm,
     fontWeight: Typography.weight.semibold,
-    color: '#fff',
+    color: Colors.dark.bg,
   },
   previewSection: {
     marginTop: Spacing.sm,
@@ -510,43 +464,12 @@ const styles = StyleSheet.create({
   slotChipPeriod: {
     fontSize: Typography.size.xs,
     fontWeight: Typography.weight.bold,
-    color: Colors.rose,
+    color: Colors.brand,
     width: 24,
   },
   slotChipName: {
     fontSize: Typography.size.sm,
     color: Colors.dark.text,
     flex: 1,
-  },
-  footer: {
-    paddingHorizontal: Spacing['2xl'],
-    paddingBottom: Spacing['4xl'],
-    paddingTop: Spacing.base,
-    gap: Spacing.md,
-  },
-  backButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-    paddingVertical: Spacing.md,
-  },
-  backText: {
-    fontSize: Typography.size.base,
-    color: Colors.dark.textSecondary,
-  },
-  ctaButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8,
-    backgroundColor: Colors.rose,
-    paddingVertical: Spacing.base,
-    borderRadius: BorderRadius.md,
-  },
-  ctaText: {
-    fontSize: Typography.size.md,
-    fontWeight: Typography.weight.semibold,
-    color: '#fff',
   },
 });

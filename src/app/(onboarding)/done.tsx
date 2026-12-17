@@ -3,14 +3,13 @@
  */
 
 import React from 'react';
-import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
+import { ScrollView, View, Text, TouchableOpacity, StyleSheet } from 'react-native';
 import { useRouter } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useSQLiteContext } from 'expo-sqlite';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import * as Haptics from 'expo-haptics';
 import { setOnboardingComplete } from '@/database/queries';
-import { Logo } from '@/components/Logo';
 import { Colors } from '@/theme/colors';
 import { Typography } from '@/theme/typography';
 import { Spacing, BorderRadius } from '@/theme/spacing';
@@ -27,15 +26,15 @@ export default function DoneScreen() {
   };
 
   return (
-    <View style={[styles.container, { paddingTop: Math.max(insets.top, 20) + Spacing['4xl'] }]}>
+    <ScrollView style={{ backgroundColor: Colors.dark.bg }} contentContainerStyle={[styles.container, { paddingTop: Math.max(insets.top, 20) + Spacing['4xl'] }]}>
       <View style={styles.content}>
         <View style={styles.successIcon}>
           <Ionicons name="checkmark-circle" size={72} color={Colors.success} />
         </View>
 
-        <Text style={styles.title}>You're All Set!</Text>
+        <Text style={styles.title}>You’re ready.</Text>
         <Text style={styles.subtitle}>
-          Your timetable is ready. Start tracking your attendance today.
+          Here’s how to keep your attendance up to date.
         </Text>
 
         <View style={styles.tips}>
@@ -58,23 +57,21 @@ export default function DoneScreen() {
             <Text style={styles.tipText}>Check Insights to see how many you can skip</Text>
           </View>
         </View>
-
-        <Logo size={60} />
       </View>
 
       <View style={[styles.footer, { paddingBottom: Math.max(insets.bottom, Spacing.xl) + Spacing.lg }]}>
         <TouchableOpacity style={styles.ctaButton} onPress={handleFinish} activeOpacity={0.8}>
           <Text style={styles.ctaText}>Start Tracking</Text>
-          <Ionicons name="rocket-outline" size={20} color="#fff" />
+          <Ionicons name="arrow-forward" size={20} color={Colors.dark.bg} />
         </TouchableOpacity>
       </View>
-    </View>
+    </ScrollView>
   );
 }
 
 const styles = StyleSheet.create({
   container: {
-    flex: 1,
+    flexGrow: 1,
     backgroundColor: Colors.dark.bg,
     justifyContent: 'space-between',
   },
@@ -86,7 +83,8 @@ const styles = StyleSheet.create({
     marginBottom: Spacing.xl,
   },
   title: {
-    fontSize: Typography.size['2xl'],
+    fontSize: 40,
+    letterSpacing: -1.7,
     fontWeight: Typography.weight.bold,
     color: Colors.dark.text,
     marginBottom: Spacing.sm,
@@ -129,13 +127,13 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
-    backgroundColor: Colors.rose,
+    backgroundColor: Colors.brand,
     paddingVertical: Spacing.base,
-    borderRadius: BorderRadius.md,
+    borderRadius: BorderRadius.full,
   },
   ctaText: {
     fontSize: Typography.size.md,
     fontWeight: Typography.weight.semibold,
-    color: '#fff',
+    color: Colors.dark.bg,
   },
 });

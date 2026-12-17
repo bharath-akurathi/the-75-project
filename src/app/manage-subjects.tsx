@@ -426,10 +426,10 @@ export default function ManageSubjectsScreen() {
       {/* Header */}
       <View style={[styles.header, { paddingTop: Math.max(insets.top, 20) + Spacing.sm }]}>
         <View style={styles.headerLeft}>
-          <TouchableOpacity onPress={() => router.back()} style={styles.backButton}>
+          <TouchableOpacity accessibilityLabel="Back" accessibilityRole="button" onPress={() => router.back()} style={styles.backButton}>
             <Ionicons name="arrow-back" size={24} color={Colors.dark.text} />
           </TouchableOpacity>
-          <Text style={styles.headerTitle}>Manage Subjects</Text>
+          <Text style={styles.headerTitle}>Subjects</Text>
         </View>
         <TouchableOpacity
           onPress={() => handleExportCsv('subjects')}
@@ -450,7 +450,7 @@ export default function ManageSubjectsScreen() {
         ]}
       >
         <Text style={styles.description}>
-          Tweak held/attended counts or expand a subject below to view which classes you attended by day.
+          Open a subject to see its history or adjust your attendance.
         </Text>
 
         {/* Add Subject */}
@@ -464,7 +464,7 @@ export default function ManageSubjectsScreen() {
             onSubmitEditing={handleAddSubject}
           />
           <TouchableOpacity style={styles.addSubjectButton} onPress={handleAddSubject}>
-            <Ionicons name="add" size={20} color="#fff" />
+            <Ionicons name="add" size={20} color={Colors.dark.bg} />
           </TouchableOpacity>
         </View>
 
@@ -614,11 +614,10 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     paddingBottom: Spacing.base,
     paddingHorizontal: Spacing.xl,
-    backgroundColor: Colors.dark.bgElevated,
-    borderBottomWidth: 1,
-    borderBottomColor: Colors.dark.border,
+    backgroundColor: Colors.dark.bg,
   },
   headerLeft: {
+    flexShrink: 1,
     flexDirection: 'row',
     alignItems: 'center',
   },
@@ -640,9 +639,13 @@ const styles = StyleSheet.create({
   },
   backButton: {
     marginRight: Spacing.md,
+    width: 44, height: 44, borderRadius: 22,
+    backgroundColor: Colors.dark.bgCard, alignItems: 'center', justifyContent: 'center',
   },
   headerTitle: {
-    fontSize: Typography.size.lg,
+    flexShrink: 1,
+    letterSpacing: -0.8,
+    fontSize: Typography.size.xl,
     fontWeight: Typography.weight.bold,
     color: Colors.dark.text,
   },
@@ -823,15 +826,15 @@ const styles = StyleSheet.create({
     borderColor: Colors.dark.border,
   },
   filterChipActive: {
-    backgroundColor: Colors.rose,
-    borderColor: Colors.rose,
+    backgroundColor: Colors.brand,
+    borderColor: Colors.brand,
   },
   filterChipText: {
     fontSize: Typography.size.xs,
     color: Colors.dark.textSecondary,
   },
   filterChipTextActive: {
-    color: '#fff',
+    color: Colors.dark.bg,
     fontWeight: Typography.weight.semibold,
   },
   historyList: {

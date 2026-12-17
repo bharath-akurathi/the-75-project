@@ -12,7 +12,7 @@ import {
 } from '@/database/calculations';
 import { Colors } from '@/theme/colors';
 import { Typography } from '@/theme/typography';
-import { Spacing, BorderRadius } from '@/theme/spacing';
+import { Spacing } from '@/theme/spacing';
 
 interface SubjectRowProps {
   subjectName: string;
@@ -55,7 +55,7 @@ export function SubjectRow({
   const content = (
     <>
       <View style={styles.header}>
-        <Text style={styles.subjectName} numberOfLines={1}>{subjectName}</Text>
+        <Text style={styles.subjectName} numberOfLines={2}>{subjectName}</Text>
         <View style={styles.percentageContainer}>
           <Text style={[isZeroHeld ? styles.zeroPercentage : styles.percentage, { color }]}>
             {percentageLabel}
@@ -99,7 +99,7 @@ export function SubjectRow({
             <>
               <Ionicons name="alert-circle" size={13} color={Colors.amber} />
               <Text style={[styles.bunkText, { color: Colors.amber }]}>
-                At the edge
+                No skips left
               </Text>
             </>
           )}
@@ -121,18 +121,15 @@ export function SubjectRow({
 
 const styles = StyleSheet.create({
   container: {
-    backgroundColor: Colors.dark.bgCard,
-    borderRadius: BorderRadius.lg,
-    padding: Spacing.base,
-    marginBottom: Spacing.md,
-    borderWidth: 1,
-    borderColor: Colors.dark.border,
+    paddingVertical: 18,
+    borderBottomWidth: 1,
+    borderBottomColor: Colors.dark.border,
   },
   header: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    marginBottom: Spacing.sm,
+    marginBottom: Spacing.md,
   },
   subjectName: {
     fontSize: Typography.size.base,
@@ -155,10 +152,10 @@ const styles = StyleSheet.create({
     fontWeight: Typography.weight.semibold,
   },
   barContainer: {
-    height: 6,
+    height: 5,
     backgroundColor: Colors.dark.border,
     borderRadius: 3,
-    marginBottom: Spacing.sm,
+    marginBottom: Spacing.md,
     overflow: 'visible',
     position: 'relative',
   },
@@ -176,6 +173,8 @@ const styles = StyleSheet.create({
     borderRadius: 1,
   },
   statsRow: {
+    flexWrap: 'wrap',
+    gap: 4,
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',

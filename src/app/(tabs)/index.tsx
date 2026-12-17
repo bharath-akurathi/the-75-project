@@ -3,7 +3,7 @@
  * Daily attendance marking with date selector for past dates
  */
 
-import React, { useState, useCallback, useRef } from 'react';
+import React, { useState, useCallback, useRef, useMemo } from 'react';
 import {
   View,
   Text,
@@ -22,10 +22,8 @@ import type { TimetableSlotWithSubject, DailyException, UserPreferences, ExamPer
 import { PeriodCard, PeriodStatus } from '@/components/PeriodCard';
 import { EmptyState } from '@/components/EmptyState';
 import { Logo } from '@/components/Logo';
-import { getDayOfWeek, formatDate, formatDateDisplay, getDatesFromStart, getEffectiveEndDateStr, isToday, parseDate } from '@/utils/dateHelpers';
+import { getDayOfWeek, formatDate, formatDateDisplay, getDatesFromStart, getEffectiveEndDateStr, isToday } from '@/utils/dateHelpers';
 import { Colors } from '@/theme/colors';
-import { Typography } from '@/theme/typography';
-import { Spacing, BorderRadius } from '@/theme/spacing';
 
 export default function TodayScreen() {
   const db = useSQLiteContext();
@@ -49,7 +47,10 @@ export default function TodayScreen() {
   const isSunday = dayOfWeek === 'Sunday';
   const isViewingToday = isToday(selectedDate);
   const effectiveEndStr = getEffectiveEndDateStr(prefs?.semester_end, todayStr);
-  const dates = getDatesFromStart(prefs?.semester_start || todayStr, prefs?.semester_end, todayStr);
+  const dates = useMemo(
+    () => prefs ? getDatesFromStart(prefs.semester_start, prefs.semester_end, todayStr) : [],
+    [prefs, todayStr]
+  );
   const isOutsideWindow = Boolean(
     prefs &&
       (!prefs.semester_start ||
@@ -162,101 +163,84 @@ export default function TodayScreen() {
 
   return (
     <View style={styles.container}>
-      {/* Header */}
-      <View style={[styles.header, { paddingTop: Math.max(insets.top, 20) + Spacing.sm }]}>
-        <View style={styles.headerTop}>
-          <View style={styles.brandRow}>
-            <Logo size={32} />
-            <Text style={styles.headerTitle}>The 75 Project</Text>
-          </View>
-          {!isViewingToday && (
-            <TouchableOpacity style={styles.jumpTodayButton} onPress={handleJumpToToday}>
-              <Ionicons name="today-outline" size={14} color={Colors.amber} />
-              <Text style={styles.jumpTodayText}>Today</Text>
-            </TouchableOpacity>
-          )}
-        </View>
-
-        {/* Date Selector */}
-        <ScrollView
-          ref={dateScrollerRef}
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          style={styles.dateScroller}
-          contentContainerStyle={styles.dateScrollerContent}
-          onContentSizeChange={() => {
-            if (!didInitialScrollRef.current && dates.length > 0) {
-              didInitialScrollRef.current = true;
-              dateScrollerRef.current?.scrollToEnd({ animated: false });
-            }
-          }}
-        >
-          {dates.map((date, index) => {
-            const isSelected = formatDate(date) === formatDate(selectedDate);
-            const isTodayDate = isToday(date);
-            const dayStr = getDayOfWeek(date);
-            const isSun = dayStr === 'Sunday';
-
-            return (
-              <TouchableOpacity
-                key={index}
-                style={[
-                  styles.dateChip,
-                  isSelected && styles.dateChipSelected,
-                  isSun && styles.dateChipSunday,
-                ]}
-                onPress={() => {
-                  Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-                  setSelectedDate(date);
-                }}
-              >
-                <Text style={[
-                  styles.dateChipDay,
-                  isSelected && styles.dateChipDaySelected,
-                ]}>
-                  {dayStr.slice(0, 3)}
-                </Text>
-                <Text style={[
-                  styles.dateChipNum,
-                  isSelected && styles.dateChipNumSelected,
-                ]}>
-                  {date.getDate()}
-                </Text>
-                {isTodayDate && <View style={[styles.todayDot, isSelected && styles.todayDotSelected]} />}
-              </TouchableOpacity>
-            );
-          })}
-        </ScrollView>
-
-        {/* Day Header */}
-        <View style={styles.dayHeader}>
-          <Text style={styles.dayTitle}>
-            {isToday(selectedDate) ? 'Today' : formatDateDisplay(selectedDate)}
-          </Text>
-          {!isSunday && totalClasses > 0 && (
-            <View style={styles.statsChips}>
-              <View style={[styles.statChip, { backgroundColor: Colors.successBg }]}>
-                <Text style={[styles.statChipText, { color: Colors.success }]}>{presentCount} present</Text>
-              </View>
-              {absentCount > 0 && (
-                <View style={[styles.statChip, { backgroundColor: Colors.dangerBg }]}>
-                  <Text style={[styles.statChipText, { color: Colors.danger }]}>{absentCount} absent</Text>
-                </View>
-              )}
-            </View>
-          )}
-        </View>
-      </View>
-
-      {/* Period Cards */}
       <ScrollView
         style={styles.cardsList}
         contentContainerStyle={styles.cardsListContent}
         showsVerticalScrollIndicator={false}
         refreshControl={
-          <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={Colors.rose} />
+          <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={Colors.brand} />
         }
       >
+        <View style={[styles.header, { paddingTop: insets.top + 14 }]}>
+          <View style={styles.masthead}>
+            <View style={styles.wordmark}>
+              <Logo size={32} />
+              <Text style={styles.name}>The 75 Project</Text>
+            </View>
+            {!isViewingToday && dates.length > 0 && (
+              <TouchableOpacity accessibilityRole="button" style={styles.jump} onPress={handleJumpToToday}>
+                <Ionicons name="return-up-forward" size={16} color={Colors.brand} />
+                <Text style={styles.jumpText}>{effectiveEndStr < todayStr ? 'Last day' : 'Today'}</Text>
+              </TouchableOpacity>
+            )}
+          </View>
+          <View style={styles.headline}>
+            <Text style={styles.title} accessibilityRole="header">
+              {isViewingToday ? 'Today' : dayOfWeek}<Text style={styles.dot}>.</Text>
+            </Text>
+            <Text style={styles.dateLabel}>{formatDateDisplay(selectedDate).split(', ')[1]}</Text>
+          </View>
+
+          <ScrollView
+            ref={dateScrollerRef}
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.dates}
+            onContentSizeChange={() => {
+              if (prefs && !didInitialScrollRef.current && dates.length > 0) {
+                didInitialScrollRef.current = true;
+                dateScrollerRef.current?.scrollToEnd({ animated: false });
+              }
+            }}
+          >
+            {dates.map(date => {
+              const selected = formatDate(date) === dateStr;
+              return (
+                <TouchableOpacity
+                  key={formatDate(date)}
+                  accessibilityRole="button"
+                  accessibilityLabel={formatDateDisplay(date)}
+                  accessibilityState={{ selected }}
+                  style={[styles.chip, selected && styles.chipSelected]}
+                  onPress={() => {
+                    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                    setSelectedDate(date);
+                  }}
+                >
+                  <Text style={[styles.weekday, selected && styles.selectedText]}>
+                    {getDayOfWeek(date).slice(0, 3)}
+                  </Text>
+                  <Text style={[styles.dayNumber, selected && styles.selectedText]}>{date.getDate()}</Text>
+                  {isToday(date) && <View style={[styles.todayMark, selected && styles.chipDark]} />}
+                </TouchableOpacity>
+              );
+            })}
+          </ScrollView>
+
+          {totalClasses > 0 && (
+            <View style={styles.summary}>
+              <Text style={styles.schedule}>Schedule</Text>
+              <View style={styles.counts}>
+                <Text style={styles.count}>{presentCount} present</Text>
+                {absentCount > 0 && <Text style={styles.absent}>{absentCount} absent</Text>}
+                {totalClasses > presentCount + absentCount && (
+                  <Text style={styles.count}>{totalClasses - presentCount - absentCount} cancelled</Text>
+                )}
+              </View>
+            </View>
+          )}
+        </View>
+
         {!isDateSynced ? (
           <View style={styles.emptyContainer}>
             <EmptyState
@@ -319,133 +303,43 @@ export default function TodayScreen() {
 }
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: Colors.dark.bg,
+  container: { flex: 1, backgroundColor: Colors.dark.bg },
+  header: { paddingBottom: 12 },
+  masthead: {
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
+    paddingLeft: 15, paddingRight: 22, minHeight: 44,
   },
-  emptyContainer: {
-    flex: 1,
-    justifyContent: 'center',
-    paddingVertical: Spacing['4xl'],
+  wordmark: { flexDirection: 'row', alignItems: 'center', gap: 4 },
+  name: { fontSize: 18, fontWeight: '700', color: Colors.dark.text, letterSpacing: -0.6 },
+  jump: { flexDirection: 'row', alignItems: 'center', gap: 5, minHeight: 44 },
+  jumpText: { color: Colors.brand, fontSize: 14, fontWeight: '600' },
+  headline: {
+    flexDirection: 'row', alignItems: 'baseline', justifyContent: 'space-between',
+    flexWrap: 'wrap', paddingHorizontal: 22, paddingTop: 8, paddingBottom: 18,
   },
-  header: {
-    paddingBottom: Spacing.base,
-    backgroundColor: Colors.dark.bgElevated,
-    borderBottomWidth: 1,
-    borderBottomColor: Colors.dark.border,
+  title: { color: Colors.dark.text, fontWeight: '800', fontSize: 44, letterSpacing: -2 },
+  dot: { color: Colors.brand },
+  dateLabel: { color: Colors.dark.textSecondary, fontSize: 17, fontWeight: '500' },
+  dates: { flexGrow: 1, justifyContent: 'flex-end', paddingHorizontal: 20, gap: 6 },
+  chip: {
+    alignItems: 'center', justifyContent: 'center', minWidth: 46, minHeight: 70,
+    paddingVertical: 12, paddingHorizontal: 5, borderRadius: 28, backgroundColor: Colors.dark.bgElevated,
   },
-  headerTop: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: Spacing.xl,
-    marginBottom: Spacing.base,
+  chipSelected: { backgroundColor: Colors.brand },
+  weekday: { color: Colors.dark.textMuted, fontSize: 12, fontWeight: '500' },
+  dayNumber: { color: Colors.dark.text, marginTop: 3, fontSize: 19, fontWeight: '700' },
+  selectedText: { color: Colors.dark.bg },
+  todayMark: { position: 'absolute', bottom: 7, width: 4, height: 4, borderRadius: 2, backgroundColor: Colors.brand },
+  chipDark: { backgroundColor: Colors.dark.bg },
+  summary: {
+    marginTop: 24, marginHorizontal: 22, flexDirection: 'row', alignItems: 'center',
+    justifyContent: 'space-between', flexWrap: 'wrap', gap: 6,
   },
-  brandRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: Spacing.md,
-  },
-  jumpTodayButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    paddingVertical: 5,
-    paddingHorizontal: Spacing.md,
-    borderRadius: BorderRadius.full,
-    backgroundColor: Colors.warningBg,
-    borderWidth: 1,
-    borderColor: 'rgba(245, 158, 11, 0.35)',
-  },
-  jumpTodayText: {
-    fontSize: Typography.size.xs,
-    fontWeight: Typography.weight.semibold,
-    color: Colors.amber,
-  },
-  headerTitle: {
-    fontSize: Typography.size.lg,
-    fontWeight: Typography.weight.bold,
-    color: Colors.dark.text,
-  },
-  dateScroller: {
-    marginBottom: Spacing.base,
-  },
-  dateScrollerContent: {
-    paddingHorizontal: Spacing.xl,
-    gap: Spacing.sm,
-  },
-  dateChip: {
-    alignItems: 'center',
-    justifyContent: 'center',
-    width: 48,
-    height: 64,
-    borderRadius: BorderRadius.md,
-    backgroundColor: Colors.dark.bgCard,
-    borderWidth: 1,
-    borderColor: Colors.dark.border,
-  },
-  dateChipSelected: {
-    backgroundColor: Colors.rose,
-    borderColor: Colors.rose,
-  },
-  dateChipSunday: {
-    opacity: 0.4,
-  },
-  dateChipDay: {
-    fontSize: Typography.size.xs,
-    color: Colors.dark.textMuted,
-    marginBottom: 2,
-  },
-  dateChipDaySelected: {
-    color: 'rgba(255,255,255,0.8)',
-  },
-  dateChipNum: {
-    fontSize: Typography.size.md,
-    fontWeight: Typography.weight.bold,
-    color: Colors.dark.text,
-  },
-  dateChipNumSelected: {
-    color: '#fff',
-  },
-  todayDot: {
-    width: 4,
-    height: 4,
-    borderRadius: 2,
-    backgroundColor: Colors.rose,
-    marginTop: 3,
-  },
-  todayDotSelected: {
-    backgroundColor: '#fff',
-  },
-  dayHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: Spacing.xl,
-  },
-  dayTitle: {
-    fontSize: Typography.size.md,
-    fontWeight: Typography.weight.semibold,
-    color: Colors.dark.text,
-  },
-  statsChips: {
-    flexDirection: 'row',
-    gap: Spacing.sm,
-  },
-  statChip: {
-    paddingVertical: 3,
-    paddingHorizontal: Spacing.sm,
-    borderRadius: BorderRadius.sm,
-  },
-  statChipText: {
-    fontSize: Typography.size.xs,
-    fontWeight: Typography.weight.medium,
-  },
-  cardsList: {
-    flex: 1,
-  },
-  cardsListContent: {
-    padding: Spacing.xl,
-    paddingBottom: Spacing['4xl'],
-  },
+  schedule: { color: Colors.dark.text, fontSize: 19, fontWeight: '600', letterSpacing: -0.6 },
+  counts: { flexDirection: 'row', gap: 10, flexWrap: 'wrap' },
+  count: { fontSize: 13, color: Colors.dark.textSecondary },
+  absent: { fontSize: 13, color: Colors.absent.text },
+  cardsList: { flex: 1 },
+  cardsListContent: { flexGrow: 1, paddingBottom: 32 },
+  emptyContainer: { flex: 1, justifyContent: 'center' },
 });

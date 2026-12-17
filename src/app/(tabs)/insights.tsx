@@ -15,7 +15,6 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { useSQLiteContext } from 'expo-sqlite';
 import { useFocusEffect, useRouter } from 'expo-router';
-import Ionicons from '@expo/vector-icons/Ionicons';
 import * as Haptics from 'expo-haptics';
 import { getPreferences, setCalculationMode } from '@/database/queries';
 import {
@@ -27,10 +26,7 @@ import {
 import { AttendanceRing } from '@/components/AttendanceRing';
 import { SubjectRow } from '@/components/SubjectRow';
 import { EmptyState } from '@/components/EmptyState';
-import { Logo } from '@/components/Logo';
 import { Colors } from '@/theme/colors';
-import { Typography } from '@/theme/typography';
-import { Spacing, BorderRadius } from '@/theme/spacing';
 
 export default function InsightsScreen() {
   const db = useSQLiteContext();
@@ -72,8 +68,11 @@ export default function InsightsScreen() {
 
   const onRefresh = async () => {
     setRefreshing(true);
-    await loadData();
-    setRefreshing(false);
+    try {
+      await loadData();
+    } finally {
+      setRefreshing(false);
+    }
   };
 
   const handleSwitchMode = async (nextMode: 'aggregate' | 'per_subject') => {
@@ -87,161 +86,92 @@ export default function InsightsScreen() {
     router.push({ pathname: '/manage-subjects', params: { subjectId: String(subjectId) } });
   };
 
-  const getBunkMeterColor = (safeBunks: number) => {
-    if (safeBunks >= 5) return Colors.success;
-    if (safeBunks >= 1) return Colors.amber;
-    return Colors.danger;
-  };
+  const overall = mode === 'aggregate' ? aggregateData : null;
 
   return (
     <View style={styles.container}>
-      {/* Header */}
-      <View style={[styles.header, { paddingTop: Math.max(insets.top, 20) + Spacing.sm }]}>
-        <View style={styles.headerTopRow}>
-          <View style={styles.headerRow}>
-            <Logo size={28} />
-            <Text style={styles.headerTitle}>Insights</Text>
-          </View>
-          <View style={styles.modeToggleGroup}>
-            {(
-              [
-                { key: 'aggregate', label: 'Aggregate' },
-                { key: 'per_subject', label: 'Per-Subject' },
-              ] as const
-            ).map((option) => {
-              const active = mode === option.key;
-              return (
-                <TouchableOpacity
-                  key={option.key}
-                  style={[styles.modeToggleChip, active && styles.modeToggleChipActive]}
-                  onPress={() => handleSwitchMode(option.key)}
-                >
-                  <Text style={[styles.modeToggleText, active && styles.modeToggleTextActive]}>
-                    {option.label}
-                  </Text>
-                </TouchableOpacity>
-              );
-            })}
-          </View>
+      <View style={[styles.header, { paddingTop: insets.top + 16 }]}>
+        <Text accessibilityRole="header" style={styles.title}>
+          Insights<Text style={styles.dot}>.</Text>
+        </Text>
+        <View style={styles.toggle}>
+          {(['aggregate', 'per_subject'] as const).map(option => {
+            const selected = option === mode;
+            return (
+              <TouchableOpacity
+                key={option}
+                accessibilityRole="tab"
+                accessibilityState={{ selected }}
+                style={[styles.option, selected && styles.selected]}
+                onPress={() => handleSwitchMode(option)}
+              >
+                <Text style={[styles.optionLabel, selected && styles.selectedLabel]}>
+                  {option === 'aggregate' ? 'Overall' : 'By subject'}
+                </Text>
+              </TouchableOpacity>
+            );
+          })}
         </View>
       </View>
-
       <ScrollView
-        style={styles.content}
-        contentContainerStyle={styles.contentInner}
+        contentContainerStyle={styles.content}
         showsVerticalScrollIndicator={false}
         refreshControl={
-          <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={Colors.rose} />
+          <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={Colors.brand} />
         }
       >
         {!hasData ? (
           <EmptyState
-            icon="bar-chart-outline"
-            title="No Data Yet"
-            subtitle="Start marking attendance to see your insights here."
+            icon="stats-chart-outline"
+            title="No attendance yet"
+            subtitle="Add classes to your timetable in Settings to see your progress."
           />
-        ) : mode === 'aggregate' && aggregateData ? (
-          <>
-            {/* Central Ring */}
-            <View style={styles.ringSection}>
-              <AttendanceRing
-                percentage={aggregateData.percentage}
-                attended={aggregateData.totalAttended}
-                held={aggregateData.totalHeld}
-                size={200}
-                label="Overall Attendance"
-                sublabel={
-                  aggregateData.totalHeld > 0
-                    ? `${aggregateData.totalAttended} / ${aggregateData.totalHeld} classes`
-                    : 'No classes held yet'
-                }
-              />
-            </View>
-
-            {/* Bunk Meter */}
-            <View style={styles.bunkMeterCard}>
-              <Text style={styles.bunkMeterLabel}>THE BUNK METER</Text>
-              <View style={styles.bunkMeterCenter}>
-                {aggregateData.totalHeld === 0 ? (
-                  <>
-                    <Text style={[styles.bunkMeterNumber, { color: Colors.dark.textMuted }]}>
-                      0
-                    </Text>
-                    <Text style={styles.bunkMeterUnit}>
-                      No classes held yet
-                    </Text>
-                  </>
-                ) : aggregateData.isEligible ? (
-                  <>
-                    <Text style={[styles.bunkMeterNumber, { color: getBunkMeterColor(aggregateData.safeBunks) }]}>
-                      {aggregateData.safeBunks}
-                    </Text>
-                    <Text style={styles.bunkMeterUnit}>
-                      class{aggregateData.safeBunks !== 1 ? 'es' : ''} you can safely skip
-                    </Text>
-                  </>
-                ) : (
-                  <>
-                    <Text style={[styles.bunkMeterNumber, { color: Colors.danger }]}>
-                      {aggregateData.classesNeeded}
-                    </Text>
-                    <Text style={[styles.bunkMeterUnit, { color: Colors.danger }]}>
-                      more class{aggregateData.classesNeeded !== 1 ? 'es' : ''} needed to reach 75%
-                    </Text>
-                  </>
-                )}
-              </View>
-            </View>
-
-            {/* Stats Grid */}
-            <View style={styles.statsGrid}>
-              <View style={styles.statCard}>
-                <Ionicons name="school-outline" size={20} color={Colors.amber} />
-                <Text style={styles.statValue}>{aggregateData.totalHeld}</Text>
-                <Text style={styles.statLabel}>Total Held</Text>
-              </View>
-              <View style={styles.statCard}>
-                <Ionicons name="checkmark-circle-outline" size={20} color={Colors.success} />
-                <Text style={styles.statValue}>{aggregateData.totalAttended}</Text>
-                <Text style={styles.statLabel}>Attended</Text>
-              </View>
-              <View style={styles.statCard}>
-                <Ionicons name="close-circle-outline" size={20} color={Colors.absent.text} />
-                <Text style={styles.statValue}>{aggregateData.totalHeld - aggregateData.totalAttended}</Text>
-                <Text style={styles.statLabel}>Missed</Text>
-              </View>
-            </View>
-
-            {/* Per-Subject List in Aggregate Mode */}
-            <View style={{ marginTop: Spacing.xl }}>
-              <Text style={styles.sectionTitle}>Per-Subject Breakdown</Text>
-              <Text style={styles.sectionSubtitle}>
-                Sorted by attendance — lowest first
-              </Text>
-              
-              {subjectData.map((subject) => (
-                <SubjectRow
-                  key={subject.subjectId}
-                  subjectName={subject.subjectName}
-                  percentage={subject.percentage}
-                  safeBunks={subject.safeBunks}
-                  classesNeeded={subject.classesNeeded}
-                  held={subject.held}
-                  attended={subject.attended}
-                  onPress={() => handleOpenSubject(subject.subjectId)}
-                />
-              ))}
-            </View>
-          </>
         ) : (
           <>
-            {/* Per-Subject List */}
-            <Text style={styles.sectionTitle}>Subjects by Risk</Text>
-            <Text style={styles.sectionSubtitle}>
-              Sorted by attendance — lowest first
-            </Text>
-
-            {subjectData.map((subject) => (
+            {overall && (
+              <>
+                <View style={styles.overview}>
+                  <AttendanceRing
+                    percentage={overall.percentage}
+                    attended={overall.totalAttended}
+                    held={overall.totalHeld}
+                    size={232}
+                    strokeWidth={11}
+                    label="Attendance"
+                    sublabel="Target 75%"
+                  />
+                  <View style={styles.stats}>
+                    {[
+                      { label: 'Held', value: overall.totalHeld },
+                      { label: 'Attended', value: overall.totalAttended },
+                      { label: 'Missed', value: overall.totalHeld - overall.totalAttended },
+                    ].map(stat => (
+                      <View style={styles.stat} key={stat.label}>
+                        <Text style={styles.value}>{stat.value}</Text>
+                        <Text style={styles.caption}>{stat.label}</Text>
+                      </View>
+                    ))}
+                  </View>
+                </View>
+                {overall.totalHeld > 0 && (
+                  <View style={[styles.meter, !overall.isEligible && styles.recovery]}>
+                    <Text style={styles.number}>
+                      {overall.isEligible ? overall.safeBunks : overall.classesNeeded}
+                    </Text>
+                    <Text style={styles.advice}>
+                      {overall.isEligible
+                        ? (overall.safeBunks === 1 ? 'class you can safely skip' : 'classes you can safely skip')
+                        : (overall.classesNeeded === 1 ? 'more class to reach 75%' : 'more classes to reach 75%')}
+                    </Text>
+                  </View>
+                )}
+              </>
+            )}
+            <View style={styles.section}>
+              <Text style={styles.heading}>Subjects</Text>
+              <Text style={styles.caption}>Lowest attendance first</Text>
+            </View>
+            {subjectData.map(subject => (
               <SubjectRow
                 key={subject.subjectId}
                 subjectName={subject.subjectName}
@@ -261,130 +191,34 @@ export default function InsightsScreen() {
 }
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: Colors.dark.bg,
+  container: { flex: 1, backgroundColor: Colors.dark.bg },
+  header: { paddingHorizontal: 20, paddingBottom: 12 },
+  title: { color: Colors.dark.text, fontSize: 42, fontWeight: '800', letterSpacing: -2 },
+  dot: { color: Colors.brand },
+  toggle: {
+    marginTop: 18, flexDirection: 'row', backgroundColor: Colors.dark.bgCard,
+    borderRadius: 28, padding: 4,
   },
-  header: {
-    paddingBottom: Spacing.base,
-    paddingHorizontal: Spacing.xl,
-    backgroundColor: Colors.dark.bgElevated,
-    borderBottomWidth: 1,
-    borderBottomColor: Colors.dark.border,
+  option: { flex: 1, alignItems: 'center', justifyContent: 'center', minHeight: 44, borderRadius: 24 },
+  selected: { backgroundColor: Colors.dark.text },
+  optionLabel: { fontSize: 15, fontWeight: '600', color: Colors.dark.textSecondary },
+  selectedLabel: { color: Colors.dark.bg },
+  content: { paddingHorizontal: 20, paddingBottom: 32 },
+  overview: { alignItems: 'center', paddingVertical: 14 },
+  stats: { flexDirection: 'row', marginTop: 18, marginBottom: 6 },
+  stat: { flex: 1, alignItems: 'center', gap: 3 },
+  value: { fontWeight: '700', fontSize: 26, letterSpacing: -1, color: Colors.dark.text },
+  caption: { fontSize: 13, color: Colors.dark.textSecondary },
+  meter: {
+    flexDirection: 'row', alignItems: 'center', gap: 18, borderRadius: 22, paddingHorizontal: 22,
+    paddingVertical: 12, backgroundColor: Colors.success,
   },
-  headerTopRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: Spacing.sm,
+  recovery: { backgroundColor: Colors.brand },
+  number: { color: Colors.dark.bg, fontWeight: '800', fontSize: 44, letterSpacing: -2 },
+  advice: { flex: 1, color: Colors.dark.bg, fontWeight: '600', fontSize: 17, letterSpacing: -0.4 },
+  section: {
+    flexDirection: 'row', alignItems: 'baseline', flexWrap: 'wrap', gap: 6,
+    justifyContent: 'space-between', paddingTop: 18, paddingBottom: 4,
   },
-  headerRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: Spacing.md,
-  },
-  headerTitle: {
-    fontSize: Typography.size.lg,
-    fontWeight: Typography.weight.bold,
-    color: Colors.dark.text,
-  },
-  modeToggleGroup: {
-    flexDirection: 'row',
-    backgroundColor: Colors.dark.bgCard,
-    borderRadius: BorderRadius.md,
-    padding: 3,
-    borderWidth: 1,
-    borderColor: Colors.dark.border,
-  },
-  modeToggleChip: {
-    paddingVertical: 5,
-    paddingHorizontal: Spacing.sm + 2,
-    borderRadius: BorderRadius.sm,
-  },
-  modeToggleChipActive: {
-    backgroundColor: Colors.rose,
-  },
-  modeToggleText: {
-    fontSize: Typography.size.xs,
-    fontWeight: Typography.weight.medium,
-    color: Colors.dark.textSecondary,
-  },
-  modeToggleTextActive: {
-    color: '#fff',
-    fontWeight: Typography.weight.semibold,
-  },
-  content: {
-    flex: 1,
-  },
-  contentInner: {
-    padding: Spacing.xl,
-    paddingBottom: Spacing['4xl'],
-  },
-  ringSection: {
-    alignItems: 'center',
-    paddingVertical: Spacing['2xl'],
-  },
-  bunkMeterCard: {
-    backgroundColor: Colors.dark.bgCard,
-    borderRadius: BorderRadius.xl,
-    padding: Spacing.xl,
-    alignItems: 'center',
-    marginBottom: Spacing.xl,
-    borderWidth: 1,
-    borderColor: Colors.dark.border,
-  },
-  bunkMeterLabel: {
-    fontSize: Typography.size.xs,
-    fontWeight: Typography.weight.bold,
-    color: Colors.dark.textMuted,
-    letterSpacing: Typography.letterSpacing.widest,
-    marginBottom: Spacing.base,
-  },
-  bunkMeterCenter: {
-    alignItems: 'center',
-  },
-  bunkMeterNumber: {
-    fontSize: Typography.size.hero,
-    fontWeight: Typography.weight.heavy,
-    letterSpacing: Typography.letterSpacing.tight,
-  },
-  bunkMeterUnit: {
-    fontSize: Typography.size.sm,
-    color: Colors.dark.textSecondary,
-    marginTop: 4,
-  },
-  statsGrid: {
-    flexDirection: 'row',
-    gap: Spacing.md,
-  },
-  statCard: {
-    flex: 1,
-    backgroundColor: Colors.dark.bgCard,
-    borderRadius: BorderRadius.lg,
-    padding: Spacing.base,
-    alignItems: 'center',
-    gap: 6,
-    borderWidth: 1,
-    borderColor: Colors.dark.border,
-  },
-  statValue: {
-    fontSize: Typography.size.xl,
-    fontWeight: Typography.weight.bold,
-    color: Colors.dark.text,
-  },
-  statLabel: {
-    fontSize: Typography.size.xs,
-    color: Colors.dark.textMuted,
-  },
-  sectionTitle: {
-    fontSize: Typography.size.lg,
-    fontWeight: Typography.weight.bold,
-    color: Colors.dark.text,
-    marginBottom: 4,
-  },
-  sectionSubtitle: {
-    fontSize: Typography.size.sm,
-    color: Colors.dark.textMuted,
-    marginBottom: Spacing.xl,
-  },
+  heading: { color: Colors.dark.text, fontWeight: '700', fontSize: 22, letterSpacing: -0.8 },
 });

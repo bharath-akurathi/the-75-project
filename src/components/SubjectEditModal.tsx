@@ -74,7 +74,7 @@ const PRESET_OPTIONS: Array<{
     label: 'Remove Held',
     sublabel: '-1 class held',
     icon: 'remove-circle-outline',
-    accentColor: Colors.rose,
+    accentColor: Colors.brand,
   },
   {
     key: 'add_attended',
@@ -516,7 +516,7 @@ export function SubjectEditModal({
                 onPress={handleConfirmAdjustment}
                 disabled={!spec.valid || savingAdjustment}
               >
-                <Ionicons name="checkmark" size={18} color="#fff" />
+                <Ionicons name="checkmark" size={18} color={Colors.dark.bg} />
                 <Text style={styles.applyButtonText}>
                   {savingAdjustment ? 'Saving...' : 'Save Class Update'}
                 </Text>
@@ -558,7 +558,7 @@ export function SubjectEditModal({
                       hitSlop={8}
                       style={styles.deleteAdjustmentBtn}
                     >
-                      <Ionicons name="trash-outline" size={16} color={Colors.rose} />
+                      <Ionicons name="trash-outline" size={16} color={Colors.brand} />
                     </TouchableOpacity>
                   </View>
                 );
@@ -758,8 +758,8 @@ const styles = StyleSheet.create({
     borderColor: Colors.dark.border,
   },
   outcomeChipActive: {
-    borderColor: Colors.rose,
-    backgroundColor: 'rgba(244, 63, 94, 0.14)',
+    borderColor: Colors.brand,
+    backgroundColor: Colors.brandWash,
   },
   outcomeChipDisabled: {
     opacity: 0.4,
@@ -797,14 +797,14 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: Spacing.xs,
-    backgroundColor: Colors.rose,
+    backgroundColor: Colors.brand,
     borderRadius: BorderRadius.md,
     paddingVertical: Spacing.md,
   },
   applyButtonText: {
     fontSize: Typography.size.base,
     fontWeight: Typography.weight.bold,
-    color: '#fff',
+    color: Colors.dark.bg,
   },
   buttonDisabled: {
     opacity: 0.45,

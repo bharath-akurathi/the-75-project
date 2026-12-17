@@ -80,11 +80,11 @@ const styles = StyleSheet.create({
   },
   pillGradient: {
     position: 'absolute',
-    backgroundColor: Colors.rose, // Simplified from gradient — main brand color
+    backgroundColor: Colors.brand,
   },
   laserLine: {
     position: 'absolute',
-    backgroundColor: '#F43F5E',
+    backgroundColor: Colors.brand,
     borderRadius: 2,
   },
 });
