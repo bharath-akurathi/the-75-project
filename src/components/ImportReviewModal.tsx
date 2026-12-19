@@ -277,7 +277,7 @@ export function ImportReviewModal({
                 {plan.laterPlannedRevisions.length} future planned revision(s) protected
               </Text>
               <Text style={styles.infoDesc}>
-                Incoming revisions automatically stop before your next scheduled future change ({rangeLabel}).
+                Only affected meetings end early. Unrelated classes keep their dates.
               </Text>
             </View>
           )}

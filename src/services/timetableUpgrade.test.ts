@@ -17,6 +17,8 @@ import {
   addSubject,
   bulkInsertPeriodTimings,
   getAllSlots,
+  getAllPeriodTimings,
+  savePeriodTimingsTemplate,
   getAllSubjects,
   getExceptionsBetween,
   getSlotsForDay,
@@ -824,5 +826,121 @@ describe('V2 Timetable Upgrade — Interval, Conflict, Scope & Import Suite', ()
         db.close();
       }
     });
+  });
+});
+
+describe('Schedule revision boundaries', () => {
+  const from = '2027-01-18';
+  const next = '2027-01-25';
+  const feb = '2027-02-01';
+  const scope = resolveScopeDates('from_date', from, from);
+  const row = { day: 'Monday', subject_raw: 'Networks', is_lab: false, start_time: '09:00', end_time: '10:00' };
+  const times = { startMinute: 540, endMinute: 600 };
+  let db: ReturnType<typeof createInMemorySqliteDb>;
+  let net: number;
+  let os: number;
+
+  beforeEach(async () => {
+    db = createInMemorySqliteDb();
+    await migrateDatabase(db);
+    net = await addSubject(db, 'Networks', 'theory');
+    os = await addSubject(db, 'OS', 'theory');
+  });
+  afterEach(() => db.close());
+
+  async function draft(entry: typeof row & { effective_from?: string; effective_to?: string }) {
+    const parsed = validateTimetableJson(JSON.stringify({
+      version: 2,
+      days: ['Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'].map(day => ({
+        day, status: day === entry.day ? 'classes' : 'free',
+      })),
+      schedule: [entry],
+    }));
+    if (!parsed.data) throw new Error(parsed.error);
+    return planTimetableImport({
+      data: parsed.data, mode: 'replace', scope, supersedeFuture: false,
+      existingSubjects: await getAllSubjects(db), existingAliases: [],
+      existingSlots: await getAllSlots(db), periodTimings: [],
+      exceptions: await getExceptionsBetween(db, from, feb),
+      reconcileMarksMode: 'preserve_occurrences',
+    });
+  }
+
+  async function markedMonday() {
+    const id = await addSlot(db, 'Monday', 0, net, times);
+    const [slot] = await getAllSlots(db);
+    await setException(db, from, 0, net, 'absent', { classId: slot.class_id });
+    return id;
+  }
+
+  it('replacing a revision keeps absences on earlier revisions of that class', async () => {
+    const id = await markedMonday();
+    const later = await updateSlotRevision(db, id, { startMinute: 620, endMinute: 690 },
+      { ...scope, effectiveFrom: next });
+    await updateSlotRevision(db, later, { ...times, subjectId: os },
+      { type: 'whole_semester', effectiveFrom: null, effectiveTo: null });
+    expect(await getExceptionsBetween(db, from, from)).toMatchObject([{ subject_id: net, status: 'absent' }]);
+  });
+
+  it('a same-day time change retains one marked occurrence', async () => {
+    await markedMonday();
+    const plan = await draft({ ...row, start_time: '11:00', end_time: '12:00' });
+    await applyTimetableImportPlan(db, plan);
+    const slots = await getSlotsForDay(db, 'Monday', from);
+    expect(slots).toHaveLength(1);
+    expect(slots[0].start_minute).toBe(660);
+    expect(await getExceptionsBetween(db, from, from)).toMatchObject([{ class_id: slots[0].class_id, status: 'absent' }]);
+  });
+
+  it('a future Friday meeting does not restore an obsolete Monday schedule', async () => {
+    await addSlot(db, 'Monday', 0, net, times);
+    await addSlot(db, 'Friday', 0, os, { ...times, effectiveFrom: feb });
+    await applyTimetableImportPlan(db, await draft({ ...row, subject_raw: 'Physics' }));
+    expect(await getSlotsForDay(db, 'Monday', feb)).toMatchObject([{ subject_name: 'Physics' }]);
+    expect(await getSlotsForDay(db, 'Friday', '2027-02-05')).toMatchObject([{ subject_id: os }]);
+  });
+
+  it('an explicit end date shortens a matching meeting and repeat import is a no-op', async () => {
+    await addSlot(db, 'Monday', 0, net, times);
+    const entry = { ...row, effective_to: next };
+    await applyTimetableImportPlan(db, await draft(entry));
+    expect(await getSlotsForDay(db, 'Monday', next)).toHaveLength(1);
+    expect(await getSlotsForDay(db, 'Monday', feb)).toHaveLength(0);
+    expect((await draft(entry)).isNoOp).toBe(true);
+  });
+
+  it('rejects an incoming class starting exactly at a protected time boundary', async () => {
+    await addSlot(db, 'Monday', 0, os, { ...times, effectiveFrom: feb });
+    expect((await draft({ ...row, effective_from: feb })).canConfirm).toBe(false);
+  });
+
+  it('keeps a future revision of the same meeting even when its weekday changes', async () => {
+    const id = await addSlot(db, 'Monday', 0, net, times);
+    await updateSlotRevision(db, id, { ...times, dayOfWeek: 'Friday' }, { ...scope, effectiveFrom: feb });
+    const entry = { ...row, start_time: '11:00', end_time: '12:00' };
+    await applyTimetableImportPlan(db, await draft(entry));
+    expect(await getSlotsForDay(db, 'Monday', next)).toMatchObject([{ start_minute: 660 }]);
+    expect(await getSlotsForDay(db, 'Monday', feb)).toHaveLength(0);
+    expect(await getSlotsForDay(db, 'Friday', '2027-02-05')).toMatchObject([{ subject_id: net }]);
+  });
+
+  it('does not lose marks outside a shortened date range', async () => {
+    await markedMonday();
+    const entry = { ...row, effective_from: next };
+    await applyTimetableImportPlan(db, await draft(entry));
+    expect(await getSlotsForDay(db, 'Monday', from)).toHaveLength(1);
+    expect(await getExceptionsBetween(db, from, from)).toHaveLength(1);
+    expect(await getSlotsForDay(db, 'Monday', next)).toHaveLength(1);
+  });
+
+  it('rolls back template and meeting times on collision with a custom class', async () => {
+    await bulkInsertPeriodTimings(db, [{ period_num: 1, start_time: '09:00', end_time: '10:00' }]);
+    await addSlot(db, 'Monday', 1, net, times);
+    await addSlot(db, 'Monday', 0, os, { startMinute: 600, endMinute: 660 });
+    await expect(savePeriodTimingsTemplate(db, [
+      { period_num: 1, start_time: '09:30', end_time: '10:30' },
+    ], null, { applyToExistingClasses: true })).rejects.toThrow(/overlap|conflict/i);
+    expect((await getAllPeriodTimings(db))[0].start_time).toBe('09:00');
+    expect(await getSlotsForDay(db, 'Monday', from)).toMatchObject([{start_minute:540}, {start_minute:600}]);
   });
 });

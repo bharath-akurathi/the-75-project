@@ -140,6 +140,8 @@ export default function ManageTimingsScreen() {
           ? `Period timings saved and applied to ${res.updatedClasses} class(es).`
           : 'Period timing template saved.'
       );
+    } catch (error) {
+      Alert.alert('Could not save timings', error instanceof Error ? error.message : 'Please try again.');
     } finally {
       setSaving(false);
     }

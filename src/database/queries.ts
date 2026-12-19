@@ -390,6 +390,7 @@ export async function savePeriodTimingsTemplate(
       const editTo = options.effectiveTo ?? null;
       const nowIso = new Date().toISOString();
 
+      const changed = new Set<number>();
       for (const slot of slots) {
         if (!doesRevisionOverlapRange(slot, editFrom, editTo)) continue;
         const startT = timingMap.get(slot.period_num);
@@ -403,10 +404,10 @@ export async function savePeriodTimingsTemplate(
              WHERE id = ?;`,
             [startT.startMin, endT.endMin, nowIso, slot.id]
           );
-          updatedClasses++;
+          changed.add(slot.id);
         } else {
           const resolvedUnits = slot.attendance_units ?? 1;
-          await replaceSlotInScope(db, slot, {
+          const newId = await replaceSlotInScope(db, slot, {
             subjectId: slot.subject_id,
             dayOfWeek: slot.day_of_week,
             periodNum: slot.period_num,
@@ -414,11 +415,23 @@ export async function savePeriodTimingsTemplate(
             startMinute: startT.startMin,
             endMinute: endT.endMin,
             attendanceUnits: resolvedUnits > 0 ? resolvedUnits : 1,
-            effectiveFrom: editFrom,
-            effectiveTo: editTo,
+            effectiveFrom: slot.effective_from && (!editFrom || slot.effective_from > editFrom) ? slot.effective_from : editFrom,
+            effectiveTo: slot.effective_to && (!editTo || slot.effective_to < editTo) ? slot.effective_to : editTo,
             preserveClassId: true,
           });
-          updatedClasses++;
+          changed.add(newId);
+        }
+      }
+      // Check the final schedule, including custom classes that have no template.
+      // Throw inside the transaction so both template and class edits roll back.
+      updatedClasses = changed.size;
+      if (changed.size) {
+        const rows = await db.getAllAsync<TimetableSlot>('SELECT * FROM TimetableSlots;');
+        for (const row of rows) {
+          if (!changed.has(row.id)) continue;
+          if (rows.some(other => other.id !== row.id && doSlotEntriesOverlapInTimeOrPeriod(row, other))) {
+            throw new Error(`Classes overlap on ${row.day_of_week}. Adjust the timings and try again. No changes saved.`);
+          }
         }
       }
     }
@@ -716,6 +729,16 @@ async function closeOrDeleteSlotForProspectiveChange(
   await db.runAsync(
     'UPDATE TimetableSlots SET effective_to = ?, updated_at = ? WHERE id = ?;',
     [prevDate, nowIso, slotId]
+  );
+}
+
+// Several revisions can share a class ID. Only the replaced slice loses its marks.
+async function deleteRevisionMarks(db: SQLiteDatabase, row: TimetableSlot) {
+  if (!row.class_id) return;
+  await db.runAsync(
+    `DELETE FROM DailyExceptions WHERE class_id = ? AND subject_id = ?
+       AND date BETWEEN COALESCE(?, '0001-01-01') AND COALESCE(?, '9999-12-31');`,
+    [row.class_id, row.subject_id, row.effective_from ?? null, row.effective_to ?? null]
   );
 }
 
@@ -1145,7 +1168,7 @@ export async function updateSlotRevision(
       const nowIso = new Date().toISOString();
       // Never retain old attendance exceptions on a replaced subject's whole-semester rewrite
       if (isSubjectChange && existing.class_id) {
-        await db.runAsync('DELETE FROM DailyExceptions WHERE class_id = ?;', [existing.class_id]);
+        await deleteRevisionMarks(db, existing);
       }
       await db.runAsync(
         `UPDATE TimetableSlots
@@ -1287,7 +1310,7 @@ export async function resolveScheduleConflictAtomic(
       if (existingRow) {
         if (candidate.scope.type === 'whole_semester') {
           if (existingRow.class_id) {
-            await db.runAsync('DELETE FROM DailyExceptions WHERE class_id = ?;', [existingRow.class_id]);
+            await deleteRevisionMarks(db, existingRow);
           }
           await db.runAsync('DELETE FROM TimetableSlots WHERE id = ?;', [existingRow.id]);
         } else {
@@ -1311,7 +1334,7 @@ export async function resolveScheduleConflictAtomic(
       const isSubjectChange = candidate.subjectId !== editingRow.subject_id;
       if (candidate.scope.type === 'whole_semester') {
         if (isSubjectChange && editingRow.class_id) {
-          await db.runAsync('DELETE FROM DailyExceptions WHERE class_id = ?;', [editingRow.class_id]);
+          await deleteRevisionMarks(db, editingRow);
         }
         const nextClassId = isSubjectChange
           ? generateClassId()

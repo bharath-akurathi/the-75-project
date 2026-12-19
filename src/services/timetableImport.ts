@@ -13,6 +13,7 @@ import type {
   ValidatedTimetableData,
 } from '@/utils/jsonValidator';
 import {
+  dateRangesShareWeekday,
   generateClassId,
   getNextIsoDate,
   getPreviousIsoDate,
@@ -270,61 +271,12 @@ function intersectSlotDatesWithScope(
   return { effectiveFrom, effectiveTo, invalidRange };
 }
 
-function clampAgainstFutureRevisions(
-  candidate: {
-    day: string;
-    start_minute: number | null;
-    end_minute: number | null;
-    effective_from: string | null;
-    effective_to: string | null;
-  },
-  protectedFuture: TimetableSlotWithSubject[],
-  mode: ImportMode
-): { effectiveTo: string | null; clampedBeforeDate: string | null } {
-  let earliestProtectedStart: string | null = null;
-  for (const later of protectedFuture) {
-    if (!later.effective_from) continue;
-    if (candidate.effective_from && later.effective_from <= candidate.effective_from) {
-      continue;
-    }
-    if (candidate.effective_to && later.effective_from > candidate.effective_to) {
-      continue;
-    }
-
-    if (mode === 'replace') {
-      // Full replacement stops cleanly before any protected future weekly switchover
-      if (!earliestProtectedStart || later.effective_from < earliestProtectedStart) {
-        earliestProtectedStart = later.effective_from;
-      }
-    } else if (
-      later.day_of_week === candidate.day &&
-      later.start_minute != null &&
-      later.end_minute != null &&
-      candidate.start_minute != null &&
-      candidate.end_minute != null &&
-      intervalsOverlap(
-        candidate.start_minute,
-        candidate.end_minute,
-        later.start_minute,
-        later.end_minute
-      )
-    ) {
-      if (!earliestProtectedStart || later.effective_from < earliestProtectedStart) {
-        earliestProtectedStart = later.effective_from;
-      }
-    }
-  }
-
-  if (!earliestProtectedStart) {
-    return { effectiveTo: candidate.effective_to, clampedBeforeDate: null };
-  }
-
-  const clampedEnd = getPreviousIsoDate(earliestProtectedStart);
-  const finalTo =
-    candidate.effective_to && candidate.effective_to < clampedEnd
-      ? candidate.effective_to
-      : clampedEnd;
-  return { effectiveTo: finalTo, clampedBeforeDate: earliestProtectedStart };
+function overlapsProtectedTime(inc: ResolvedIncomingSlot, later: TimetableSlotWithSubject) {
+  return later.day_of_week === inc.day &&
+    later.start_minute != null && later.end_minute != null &&
+    inc.start_minute != null && inc.end_minute != null &&
+    intervalsOverlap(inc.start_minute, inc.end_minute, later.start_minute, later.end_minute) &&
+    dateRangesShareWeekday(inc.day, inc.effective_from, inc.effective_to, later.effective_from, later.effective_to);
 }
 
 function planSinglePass(params: PlanTimetableImportParams): ImportPlan {
@@ -431,28 +383,6 @@ function planSinglePass(params: PlanTimetableImportParams): ImportPlan {
       );
     }
 
-    const clamped = clampAgainstFutureRevisions(
-      {
-        day: raw.day,
-        start_minute: startMinute,
-        end_minute: endMinute,
-        effective_from: reconciledDates.effectiveFrom,
-        effective_to: reconciledDates.effectiveTo,
-      },
-      protectedFuture,
-      mode
-    );
-
-    if (
-      clamped.effectiveTo &&
-      reconciledDates.effectiveFrom &&
-      clamped.effectiveTo < reconciledDates.effectiveFrom
-    ) {
-      blockingErrors.push(
-        `"${raw.subject_raw}" on ${raw.day} conflicts with protected future schedule starting ${clamped.clampedBeforeDate}.`
-      );
-    }
-
     const entry: ResolvedIncomingSlot = {
       index,
       day: raw.day,
@@ -467,7 +397,7 @@ function planSinglePass(params: PlanTimetableImportParams): ImportPlan {
       subjectNormalizedKey: normalizeSubjectKey(raw.subject_raw),
       is_lab: raw.is_lab,
       effective_from: reconciledDates.effectiveFrom,
-      effective_to: clamped.effectiveTo,
+      effective_to: reconciledDates.effectiveTo,
     };
 
     if (startMinute === null || endMinute === null) {
@@ -642,32 +572,42 @@ function planSinglePass(params: PlanTimetableImportParams): ImportPlan {
     );
   }
 
-  // 5. Compute clamped replacement scope & meeting-level diff
-  let effectiveReplaceScope: ScheduleScopeSpec = { ...scope };
-  if (mode === 'replace' && protectedFuture.length > 0) {
-    const earliestProtected = protectedFuture
-      .map((r) => r.effective_from!)
-      .sort()[0];
-    const maxReplaceTo = getPreviousIsoDate(earliestProtected);
-    effectiveReplaceScope = {
-      ...effectiveReplaceScope,
-      effectiveTo:
-        effectiveReplaceScope.effectiveTo && effectiveReplaceScope.effectiveTo < maxReplaceTo
-          ? effectiveReplaceScope.effectiveTo
-          : maxReplaceTo,
-    };
+  // Protect individual meetings. A Friday change cannot end the Monday schedule.
+  const meetingsToKeep: ImportPlan['meetingsToKeep'] = [];
+  for (const inc of resolvedIncoming) {
+    const subject = resolvedSubjectTargetByIncomingIndex.get(inc.index);
+    if (subject === undefined) continue;
+    const collisions = protectedFuture.filter(later => overlapsProtectedTime(inc, later));
+    const match = collisions[0];
+    if (collisions.length === 1 && match.subject_id === subject &&
+        match.start_minute === inc.start_minute && match.end_minute === inc.end_minute &&
+        match.effective_from === inc.effective_from && match.effective_to === inc.effective_to &&
+        (inc.attendance_units == null || inc.attendance_units === match.attendance_units)) {
+      // Re-importing a previously scheduled, explicitly dated meeting is a no-op.
+      meetingsToKeep.push({ existing: match, incoming: inc });
+      resolvedSubjectTargetByIncomingIndex.delete(inc.index);
+      continue;
+    }
+    for (const later of collisions) {
+      if (!later.effective_from) continue;
+      if (inc.effective_from && later.effective_from <= inc.effective_from) {
+        blockingErrors.push(`${inc.subject_raw} conflicts with protected ${later.subject_name} on ${inc.day}.`);
+        break;
+      }
+      const end = getPreviousIsoDate(later.effective_from);
+      if (!inc.effective_to || end < inc.effective_to) inc.effective_to = end;
+    }
+    if (collisions.length && !blockingErrors.length) {
+      if (!dateRangesShareWeekday(inc.day, inc.effective_from, inc.effective_to, null, null)) {
+        blockingErrors.push(`No ${inc.day} remains for ${inc.subject_raw} before the protected change.`);
+      } else {
+        warnings.push(`${inc.subject_raw} on ${inc.day} ends on ${inc.effective_to} to preserve a future class.`);
+      }
+    }
   }
 
   const slotsInScope = existingSlots.filter((s) => {
-    if (
-      !doesRevisionOverlapRange(
-        s,
-        effectiveReplaceScope.effectiveFrom,
-        effectiveReplaceScope.effectiveTo
-      )
-    ) {
-      return false;
-    }
+    if (!doesRevisionOverlapRange(s, scope.effectiveFrom, scope.effectiveTo)) return false;
     if (
       !supersedeFuture &&
       scope.effectiveFrom !== null &&
@@ -679,7 +619,6 @@ function planSinglePass(params: PlanTimetableImportParams): ImportPlan {
     return true;
   });
 
-  const meetingsToKeep: ImportPlan['meetingsToKeep'] = [];
   const meetingsToVersion: ImportPlan['meetingsToVersion'] = [];
   const meetingsToAdd: ImportPlan['meetingsToAdd'] = [];
   const meetingsToRetire: TimetableSlotWithSubject[] = [];
@@ -728,9 +667,10 @@ function planSinglePass(params: PlanTimetableImportParams): ImportPlan {
         (inc.attendance_units === undefined ||
           inc.attendance_units === slotConflicts[0].existingRevision.attendance_units) &&
         (slotConflicts[0].existingRevision.needs_resolution ?? 0) === 0 &&
-        (!inc.effective_from ||
-          !slotConflicts[0].existingRevision.effective_from ||
-          slotConflicts[0].existingRevision.effective_from <= inc.effective_from)
+        (!slotConflicts[0].existingRevision.effective_from ||
+          (inc.effective_from && slotConflicts[0].existingRevision.effective_from <= inc.effective_from)) &&
+        (!slotConflicts[0].existingRevision.effective_to ||
+          (inc.effective_to && slotConflicts[0].existingRevision.effective_to >= inc.effective_to))
       ) {
         const matched = existingSlots.find(
           (s) => s.id === slotConflicts[0].existingRevision.id
@@ -778,15 +718,18 @@ function planSinglePass(params: PlanTimetableImportParams): ImportPlan {
       if (exact) {
         matchedExistingIds.add(exact.id);
         matchedIncomingIndices.add(inc.index);
-        if (
-          inc.attendance_units !== undefined &&
-          inc.attendance_units !== (exact.attendance_units ?? 1)
-        ) {
+        const current = intersectSlotDatesWithScope(
+          scope, exact.effective_from ?? undefined, exact.effective_to ?? undefined
+        );
+        const units = inc.attendance_units ?? exact.attendance_units ?? 1;
+        if (current.effectiveFrom !== inc.effective_from ||
+            current.effectiveTo !== inc.effective_to ||
+            units !== (exact.attendance_units ?? 1)) {
           meetingsToVersion.push({
             existing: exact,
             incoming: inc,
             subjectKeyOrId: targetSubj,
-            attendanceUnits: inc.attendance_units,
+            attendanceUnits: units,
           });
         } else {
           meetingsToKeep.push({ existing: exact, incoming: inc });
@@ -887,40 +830,53 @@ function planSinglePass(params: PlanTimetableImportParams): ImportPlan {
     }
   }
 
-  // 6. Reconcile previously marked occurrences in the changed range (Bug 4)
-  const affectedMarks: AffectedMarkPreview[] = [];
-  const slotsBeingChangedOnWeekday = [
-    ...meetingsToRetire,
-    ...meetingsToVersion
-      .filter(
-        (m) =>
-          m.existing.day_of_week !== m.incoming.day ||
-          m.existing.start_minute !== m.incoming.start_minute ||
-          m.existing.end_minute !== m.incoming.end_minute
-      )
-      .map((m) => m.existing),
-  ];
+  // Protect a later revision of the same meeting even if its time or day changed.
+  for (const { existing, incoming } of meetingsToVersion) {
+    if (!existing.class_id) continue;
+    for (const later of protectedFuture) {
+      if (later.class_id !== existing.class_id || !later.effective_from ||
+          !doesRevisionOverlapRange(later, incoming.effective_from, incoming.effective_to)) continue;
+      const end = getPreviousIsoDate(later.effective_from);
+      if (!dateRangesShareWeekday(incoming.day, incoming.effective_from, end, null, null)) {
+        blockingErrors.push(`${incoming.subject_raw} conflicts with a future revision of this class.`);
+      } else {
+        incoming.effective_to = end;
+        warnings.push(`${incoming.subject_raw} ends on ${end} before its next revision.`);
+      }
+    }
+  }
 
+  // Reconciliation must use the final per-meeting date ranges.
+  const affectedMarks: AffectedMarkPreview[] = [];
+  const changedSlots = [...meetingsToRetire, ...meetingsToVersion.map(m => m.existing)];
   for (const ex of exceptions) {
-    if (effectiveReplaceScope.effectiveFrom && ex.date < effectiveReplaceScope.effectiveFrom) {
+    if (scope.effectiveFrom && ex.date < scope.effectiveFrom) {
       continue;
     }
-    if (effectiveReplaceScope.effectiveTo && ex.date > effectiveReplaceScope.effectiveTo) {
+    if (scope.effectiveTo && ex.date > scope.effectiveTo) {
       continue;
     }
     const parsed = parseLocalIsoDate(ex.date);
     if (isNaN(parsed.getTime())) continue;
     const exWeekday = getDayOfWeek(parsed);
 
-    const matchingSlot = slotsBeingChangedOnWeekday.find(
+    const matchingSlot = changedSlots.find(
       (sl) =>
         sl.day_of_week === exWeekday &&
+        doesRevisionOverlapRange(sl, ex.date, ex.date) &&
         ((ex.class_id && sl.class_id === ex.class_id) ||
           (!ex.class_id &&
             sl.subject_id === ex.subject_id &&
             sl.period_num === ex.period_num))
     );
     if (matchingSlot) {
+      // A new clock time on the same date retains the original class/date mark.
+      // Creating an extra single-day slice here would count that mark twice.
+      const remains = meetingsToVersion.some(({ existing, incoming }) =>
+        existing.id === matchingSlot.id && incoming.day === exWeekday &&
+        doesRevisionOverlapRange(incoming, ex.date, ex.date)
+      );
+      if (remains) continue;
       affectedMarks.push({
         exception: ex,
         subjectName: matchingSlot.subject_name,
@@ -990,7 +946,7 @@ function planSinglePass(params: PlanTimetableImportParams): ImportPlan {
 
   return {
     mode,
-    scope: effectiveReplaceScope,
+    scope,
     supersedeFuture,
     reconcileMarksMode,
     canConfirm: blockingErrors.length === 0,

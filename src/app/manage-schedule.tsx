@@ -271,8 +271,8 @@ export default function ManageScheduleScreen() {
       const affected = await countExceptionsForClassInRange(
         db,
         editingSlot.class_id,
-        scope.effectiveFrom,
-        scope.effectiveTo
+        scope.type === 'whole_semester' ? editingSlot.effective_from : scope.effectiveFrom,
+        scope.type === 'whole_semester' ? editingSlot.effective_to : scope.effectiveTo
       );
       if (affected.length > 0) {
         Alert.alert(
