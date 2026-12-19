@@ -195,7 +195,7 @@ export function ImportReviewModal({
 
           {/* Subject ambiguity / type mismatch / duplicate resolution */}
           {plan.subjectReviews.map((rev) => (
-            <View key={rev.normalizedKey} style={styles.reviewCard}>
+            <View key={rev.resolutionKey} style={styles.reviewCard}>
               <Text style={styles.reviewTitle}>
                 {rev.reason === 'type_mismatch'
                   ? 'Type Mismatch'
@@ -209,7 +209,7 @@ export function ImportReviewModal({
                   key={cand.id}
                   style={styles.choiceBtn}
                   onPress={() =>
-                    onResolveSubject(rev.normalizedKey, {
+                    onResolveSubject(rev.resolutionKey, {
                       action: 'reuse',
                       subjectId: cand.id,
                       saveAlias: rev.reason === 'abbreviation',
@@ -224,7 +224,7 @@ export function ImportReviewModal({
               <TouchableOpacity
                 style={styles.choiceBtnSecondary}
                 onPress={() =>
-                  onResolveSubject(rev.normalizedKey, {
+                  onResolveSubject(rev.resolutionKey, {
                     action: 'create_new',
                     name:
                       rev.reason === 'type_mismatch' &&

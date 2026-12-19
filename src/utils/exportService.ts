@@ -13,6 +13,7 @@ import {
   type SubjectClassEntry,
 } from '@/database/calculations';
 import {
+  getAllPeriodTimingTemplates,
   getAllPeriodTimings,
   getAllSlots,
   getAllSubjects,
@@ -20,6 +21,7 @@ import {
   getExceptionsBetween,
   getManualAdjustments,
   getPreferences,
+  getSubjectAliases,
   type Subject,
 } from '@/database/queries';
 import { formatDate } from '@/utils/dateHelpers';
@@ -79,17 +81,29 @@ export async function loadFullAppDataSnapshot(
   db: SQLiteDatabase
 ): Promise<FullAppDataSnapshot> {
   const today = formatDate(new Date());
-  const [preferences, subjects, periodTimings, slots, examPeriods, exceptions, manualAdjustments, report] =
-    await Promise.all([
-      getPreferences(db),
-      getAllSubjects(db),
-      getAllPeriodTimings(db),
-      getAllSlots(db),
-      getExamPeriods(db),
-      getExceptionsBetween(db, '0000-01-01', '9999-12-31'),
-      getManualAdjustments(db),
-      loadAttendanceReport(db),
-    ]);
+  const [
+    preferences,
+    subjects,
+    periodTimings,
+    periodTimingTemplates,
+    subjectAliases,
+    slots,
+    examPeriods,
+    exceptions,
+    manualAdjustments,
+    report,
+  ] = await Promise.all([
+    getPreferences(db),
+    getAllSubjects(db),
+    getAllPeriodTimings(db),
+    getAllPeriodTimingTemplates(db),
+    getSubjectAliases(db),
+    getAllSlots(db),
+    getExamPeriods(db),
+    getExceptionsBetween(db, '0000-01-01', '9999-12-31'),
+    getManualAdjustments(db),
+    loadAttendanceReport(db),
+  ]);
 
   const attendanceLog = flattenAttendanceLog(subjects, report.historyBySubject);
 
@@ -99,6 +113,8 @@ export async function loadFullAppDataSnapshot(
     subjects,
     subjectStats: report.subjectResults,
     periodTimings,
+    periodTimingTemplates,
+    subjectAliases,
     slots,
     examPeriods,
     exceptions,

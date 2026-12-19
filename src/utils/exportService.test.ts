@@ -45,6 +45,32 @@ function createMockDb(overrides?: {
     action_type: string;
     note: string | null;
   }>;
+  periodTimings?: Array<{
+    id: number;
+    day_of_week: string | null;
+    period_num: number;
+    start_time: string;
+    end_time: string;
+    start_minute: number | null;
+    end_minute: number | null;
+  }>;
+  subjectAliases?: Array<{
+    id: number;
+    alias_normalized: string;
+    subject_id: number;
+    created_at: string;
+  }>;
+  exceptions?: Array<{
+    id: number;
+    date: string;
+    period_num: number;
+    class_id?: string | null;
+    subject_id: number;
+    start_minute?: number | null;
+    end_minute?: number | null;
+    units?: number;
+    status: 'absent' | 'cancelled';
+  }>;
 }): SQLiteDatabase {
   const semesterStart = overrides?.semesterStart ?? '2026-12-01';
   const subjects = overrides?.subjects ?? [
@@ -75,6 +101,9 @@ function createMockDb(overrides?: {
     getAllAsync: jest.fn(async (sql: string) => {
       if (sql.includes('FROM Subjects')) return subjects;
       if (sql.includes('FROM ManualAdjustments')) return manualAdjustments;
+      if (sql.includes('FROM PeriodTimings')) return overrides?.periodTimings ?? [];
+      if (sql.includes('FROM SubjectAliases')) return overrides?.subjectAliases ?? [];
+      if (sql.includes('FROM DailyExceptions')) return overrides?.exceptions ?? [];
       return [];
     }),
   } as unknown as SQLiteDatabase;
@@ -112,7 +141,53 @@ describe('exportService', () => {
     const entireCsv = mockFileWrite.mock.calls[1][0] as string;
     expect(entireCsv).toContain('## PREFERENCES');
     expect(entireCsv).toContain('## MANUAL ADJUSTMENTS');
+    expect(entireCsv).toContain('## PERIOD TIMING TEMPLATES');
+    expect(entireCsv).toContain('## SUBJECT ALIASES');
+    expect(entireCsv).toContain('## DAILY EXCEPTION DETAILS');
     expect(entireCsv).toContain('4,1,DBMS Lab,lab,2026-12-12,Saturday,Added Held (Attended),1,1,Saturday session');
+  });
+
+  it('includes weekday period templates, subject aliases, and exception metadata in entire CSV export', async () => {
+    const db = createMockDb({
+      periodTimings: [
+        {
+          id: 9,
+          day_of_week: 'Friday',
+          period_num: 2,
+          start_time: '14:00',
+          end_time: '16:00',
+          start_minute: 840,
+          end_minute: 960,
+        },
+      ],
+      subjectAliases: [
+        {
+          id: 11,
+          alias_normalized: 'dbms practical',
+          subject_id: 1,
+          created_at: '2026-12-01T09:00:00.000Z',
+        },
+      ],
+      exceptions: [
+        {
+          id: 15,
+          date: '2026-12-11',
+          period_num: 0,
+          class_id: 'cls_dbms_fri',
+          subject_id: 1,
+          start_minute: 840,
+          end_minute: 960,
+          units: 2,
+          status: 'absent',
+        },
+      ],
+    });
+
+    await exportEntireDataCsv(db);
+    const csv = mockFileWrite.mock.calls[0][0] as string;
+    expect(csv).toContain('9,Friday,2,14:00,16:00,840,960');
+    expect(csv).toContain('11,dbms practical,1,DBMS Lab,lab,2026-12-01T09:00:00.000Z');
+    expect(csv).toContain('15,cls_dbms_fri,2026-12-11,0,14:00,16:00,840,960,2,1,DBMS Lab,absent');
   });
 
   it('throws clear errors when database or subject is missing', async () => {

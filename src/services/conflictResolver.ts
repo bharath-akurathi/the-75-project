@@ -11,7 +11,10 @@ import {
   overlapMinutes,
   validateTimeInterval,
 } from '../utils/timeHelpers';
-import type { ScheduleRevision } from './scheduleEngine';
+import {
+  intersectRevisionWithScope,
+  type ScheduleRevision,
+} from './scheduleEngine';
 
 export type IntervalConflictKind =
   | 'exact'
@@ -450,13 +453,21 @@ export function validateShiftAllPeriods(params: {
       continue;
     }
 
+    const inter = intersectRevisionWithScope(
+      rev.effective_from,
+      rev.effective_to,
+      effectiveFrom,
+      effectiveTo
+    );
+    if (!inter.hasOverlap) continue;
+
     const movedConflicts = detectIntervalConflicts(
       {
         day_of_week: rev.day_of_week,
         start_minute: newStart,
         end_minute: newEnd,
-        effective_from: effectiveFrom ?? rev.effective_from,
-        effective_to: effectiveTo ?? rev.effective_to,
+        effective_from: inter.effectiveFrom,
+        effective_to: inter.effectiveTo,
       },
       allRevisions,
       targetIds

@@ -74,12 +74,27 @@ export interface ResolvedIncomingSlot {
 }
 
 export interface SubjectReviewItem {
+  resolutionKey: string;
   normalizedKey: string;
+  incomingType: 'theory' | 'lab';
   rawName: string;
   isLab: boolean;
   reason: 'abbreviation' | 'type_mismatch' | 'duplicate_existing';
   candidates: Subject[];
   conflictingSubject?: Subject;
+}
+
+export class PlanStaleError extends Error {
+  constructor(
+    public readonly freshPlan: ImportPlan,
+    message?: string
+  ) {
+    super(
+      message ||
+        'The schedule or attendance marks changed while you were reviewing. Please review the updated plan before confirming.'
+    );
+    this.name = 'PlanStaleError';
+  }
 }
 
 export interface AmbiguousMeetingItem {
@@ -459,7 +474,8 @@ function planSinglePass(params: PlanTimetableImportParams): ImportPlan {
   for (const inc of resolvedIncoming) {
     const key = inc.subjectNormalizedKey;
     const incomingType: 'theory' | 'lab' = inc.is_lab ? 'lab' : 'theory';
-    const userChoice = resolvedSubjectsMap[key];
+    const resolutionKey = `${key}::${incomingType}`;
+    const userChoice = resolvedSubjectsMap[resolutionKey] ?? resolvedSubjectsMap[key];
 
     if (userChoice) {
       if (userChoice.action === 'skip') continue;
@@ -502,10 +518,12 @@ function planSinglePass(params: PlanTimetableImportParams): ImportPlan {
     const exactMatches = subjectsByNorm.get(key) ?? [];
     if (exactMatches.length > 1) {
       const sameTypeMatches = exactMatches.filter((m) => m.type === incomingType);
-      if (!reviewedKeysSeen.has(key)) {
-        reviewedKeysSeen.add(key);
+      if (!reviewedKeysSeen.has(resolutionKey)) {
+        reviewedKeysSeen.add(resolutionKey);
         subjectReviews.push({
+          resolutionKey,
           normalizedKey: key,
+          incomingType,
           rawName: inc.subject_raw,
           isLab: inc.is_lab,
           reason: 'duplicate_existing',
@@ -522,10 +540,12 @@ function planSinglePass(params: PlanTimetableImportParams): ImportPlan {
         reusedSubjectIds.add(exact.id);
         continue;
       }
-      if (!reviewedKeysSeen.has(key)) {
-        reviewedKeysSeen.add(key);
+      if (!reviewedKeysSeen.has(resolutionKey)) {
+        reviewedKeysSeen.add(resolutionKey);
         subjectReviews.push({
+          resolutionKey,
           normalizedKey: key,
+          incomingType,
           rawName: inc.subject_raw,
           isLab: inc.is_lab,
           reason: 'type_mismatch',
@@ -538,10 +558,12 @@ function planSinglePass(params: PlanTimetableImportParams): ImportPlan {
 
     const candidates = findAbbreviationCandidates(inc.subject_raw, existingSubjects);
     if (candidates.length > 0) {
-      if (!reviewedKeysSeen.has(key)) {
-        reviewedKeysSeen.add(key);
+      if (!reviewedKeysSeen.has(resolutionKey)) {
+        reviewedKeysSeen.add(resolutionKey);
         subjectReviews.push({
+          resolutionKey,
           normalizedKey: key,
+          incomingType,
           rawName: inc.subject_raw,
           isLab: inc.is_lab,
           reason: 'abbreviation',
@@ -1016,6 +1038,201 @@ export function planTimetableImport(params: PlanTimetableImportParams): ImportPl
   return initial;
 }
 
+async function executeTimetableImportPlanWrites(
+  db: SQLiteDatabase,
+  plan: ImportPlan
+): Promise<{
+  createdSubjects: number;
+  addedSessions: number;
+  movedSessions: number;
+  retiredSessions: number;
+  keptSessions: number;
+}> {
+  if (plan.isNoOp) {
+    return {
+      createdSubjects: 0,
+      addedSessions: 0,
+      movedSessions: 0,
+      retiredSessions: 0,
+      keptSessions: plan.meetingsToKeep.length,
+    };
+  }
+
+  const nowIso = new Date().toISOString();
+  const createdSubjectIdByKey = new Map<string, number>();
+
+  for (const s of plan.subjectsToCreate) {
+    const existing = await db.getFirstAsync<{ id: number }>(
+      'SELECT id FROM Subjects WHERE LOWER(TRIM(name)) = ? AND type = ? LIMIT 1;',
+      [normalizeSubjectKey(s.name), s.type]
+    );
+    if (existing) {
+      createdSubjectIdByKey.set(s.key, existing.id);
+    } else {
+      const res = await db.runAsync('INSERT INTO Subjects (name, type) VALUES (?, ?);', [
+        s.name,
+        s.type,
+      ]);
+      createdSubjectIdByKey.set(s.key, res.lastInsertRowId);
+    }
+  }
+
+  for (const alias of plan.aliasesToSave) {
+    const norm = normalizeSubjectKey(alias.aliasRaw);
+    if (!norm) continue;
+    await db.runAsync(
+      `INSERT INTO SubjectAliases (alias_normalized, subject_id, created_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(alias_normalized) DO UPDATE SET subject_id = excluded.subject_id;`,
+      [norm, alias.subjectId, nowIso]
+    );
+  }
+
+  for (const exId of plan.discardExceptionIds) {
+    await db.runAsync('DELETE FROM DailyExceptions WHERE id = ?;', [exId]);
+  }
+
+  const resolveSubjectId = (keyOrId: number | string): number => {
+    if (typeof keyOrId === 'number') return keyOrId;
+    const id = createdSubjectIdByKey.get(keyOrId);
+    if (!id) throw new Error(`Resolved subject missing for key ${keyOrId}`);
+    return id;
+  };
+
+  const applyCutout = async (slot: TimetableSlotWithSubject) => {
+    const split = splitRevisionForEditRange(
+      { effective_from: slot.effective_from, effective_to: slot.effective_to },
+      plan.scope.effectiveFrom,
+      plan.scope.effectiveTo
+    );
+    if (!split.before && !split.after) {
+      await db.runAsync('DELETE FROM TimetableSlots WHERE id = ?;', [slot.id]);
+    } else if (split.before && !split.after) {
+      await db.runAsync(
+        'UPDATE TimetableSlots SET effective_from = ?, effective_to = ?, updated_at = ? WHERE id = ?;',
+        [split.before.effective_from, split.before.effective_to, nowIso, slot.id]
+      );
+    } else if (!split.before && split.after) {
+      await db.runAsync(
+        'UPDATE TimetableSlots SET effective_from = ?, effective_to = ?, updated_at = ? WHERE id = ?;',
+        [split.after.effective_from, split.after.effective_to, nowIso, slot.id]
+      );
+    } else {
+      await db.runAsync(
+        'UPDATE TimetableSlots SET effective_from = ?, effective_to = ?, updated_at = ? WHERE id = ?;',
+        [split.before!.effective_from, split.before!.effective_to, nowIso, slot.id]
+      );
+      await db.runAsync(
+        `INSERT INTO TimetableSlots (
+           class_id, day_of_week, period_num, end_period_num, start_minute, end_minute,
+           subject_id, effective_from, effective_to, attendance_units, needs_resolution, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+        [
+          slot.class_id || generateClassId(),
+          slot.day_of_week,
+          slot.period_num,
+          slot.end_period_num ?? null,
+          slot.start_minute ?? null,
+          slot.end_minute ?? null,
+          slot.subject_id,
+          split.after!.effective_from,
+          split.after!.effective_to,
+          slot.attendance_units ?? 1,
+          slot.needs_resolution ?? 0,
+          slot.created_at || nowIso,
+          nowIso,
+        ]
+      );
+    }
+  };
+
+  for (const retired of plan.meetingsToRetire) {
+    await applyCutout(retired);
+  }
+
+  for (const move of plan.meetingsToVersion) {
+    await applyCutout(move.existing);
+    const subjectId = resolveSubjectId(move.subjectKeyOrId);
+    const preservedClassId = move.existing.class_id || generateClassId();
+    await db.runAsync(
+      `INSERT INTO TimetableSlots (
+         class_id, day_of_week, period_num, end_period_num, start_minute, end_minute,
+         subject_id, effective_from, effective_to, attendance_units, needs_resolution, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?);`,
+      [
+        preservedClassId,
+        move.incoming.day,
+        move.incoming.period_number,
+        move.incoming.end_period_number,
+        move.incoming.start_minute,
+        move.incoming.end_minute,
+        subjectId,
+        move.incoming.effective_from,
+        move.incoming.effective_to,
+        move.attendanceUnits,
+        nowIso,
+        nowIso,
+      ]
+    );
+  }
+
+  // Preserve explicitly reconciled single-date slices so marked historical occurrences stay in totals
+  for (const slice of plan.preserveMarkSlices) {
+    await db.runAsync(
+      `INSERT INTO TimetableSlots (
+         class_id, day_of_week, period_num, end_period_num, start_minute, end_minute,
+         subject_id, effective_from, effective_to, attendance_units, needs_resolution, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?);`,
+      [
+        slice.slot.class_id || generateClassId(),
+        slice.slot.day_of_week,
+        slice.slot.period_num,
+        slice.slot.end_period_num ?? null,
+        slice.slot.start_minute ?? null,
+        slice.slot.end_minute ?? null,
+        slice.slot.subject_id,
+        slice.date,
+        slice.date,
+        slice.slot.attendance_units ?? 1,
+        slice.slot.created_at || nowIso,
+        nowIso,
+      ]
+    );
+  }
+
+  for (const add of plan.meetingsToAdd) {
+    const subjectId = resolveSubjectId(add.subjectKeyOrId);
+    await db.runAsync(
+      `INSERT INTO TimetableSlots (
+         class_id, day_of_week, period_num, end_period_num, start_minute, end_minute,
+         subject_id, effective_from, effective_to, attendance_units, needs_resolution, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?);`,
+      [
+        generateClassId(),
+        add.incoming.day,
+        add.incoming.period_number,
+        add.incoming.end_period_number,
+        add.incoming.start_minute,
+        add.incoming.end_minute,
+        subjectId,
+        add.incoming.effective_from,
+        add.incoming.effective_to,
+        add.attendanceUnits,
+        nowIso,
+        nowIso,
+      ]
+    );
+  }
+
+  return {
+    createdSubjects: plan.subjectsToCreate.length,
+    addedSessions: plan.meetingsToAdd.length,
+    movedSessions: plan.meetingsToVersion.length,
+    retiredSessions: plan.meetingsToRetire.length,
+    keptSessions: plan.meetingsToKeep.length,
+  };
+}
+
 export async function applyTimetableImportPlan(
   db: SQLiteDatabase,
   plan: ImportPlan
@@ -1039,193 +1256,104 @@ export async function applyTimetableImportPlan(
     };
   }
 
-  const nowIso = new Date().toISOString();
-  const createdSubjectIdByKey = new Map<string, number>();
-
-  await db.withTransactionAsync(async () => {
-    for (const s of plan.subjectsToCreate) {
-      const existing = await db.getFirstAsync<{ id: number }>(
-        'SELECT id FROM Subjects WHERE LOWER(TRIM(name)) = ? AND type = ? LIMIT 1;',
-        [normalizeSubjectKey(s.name), s.type]
-      );
-      if (existing) {
-        createdSubjectIdByKey.set(s.key, existing.id);
-      } else {
-        const res = await db.runAsync('INSERT INTO Subjects (name, type) VALUES (?, ?);', [
-          s.name,
-          s.type,
-        ]);
-        createdSubjectIdByKey.set(s.key, res.lastInsertRowId);
-      }
-    }
-
-    for (const alias of plan.aliasesToSave) {
-      const norm = normalizeSubjectKey(alias.aliasRaw);
-      if (!norm) continue;
-      await db.runAsync(
-        `INSERT INTO SubjectAliases (alias_normalized, subject_id, created_at)
-         VALUES (?, ?, ?)
-         ON CONFLICT(alias_normalized) DO UPDATE SET subject_id = excluded.subject_id;`,
-        [norm, alias.subjectId, nowIso]
-      );
-    }
-
-    for (const exId of plan.discardExceptionIds) {
-      await db.runAsync('DELETE FROM DailyExceptions WHERE id = ?;', [exId]);
-    }
-
-    const resolveSubjectId = (keyOrId: number | string): number => {
-      if (typeof keyOrId === 'number') return keyOrId;
-      const id = createdSubjectIdByKey.get(keyOrId);
-      if (!id) throw new Error(`Resolved subject missing for key ${keyOrId}`);
-      return id;
-    };
-
-    const applyCutout = async (slot: TimetableSlotWithSubject) => {
-      const split = splitRevisionForEditRange(
-        { effective_from: slot.effective_from, effective_to: slot.effective_to },
-        plan.scope.effectiveFrom,
-        plan.scope.effectiveTo
-      );
-      if (!split.before && !split.after) {
-        await db.runAsync('DELETE FROM TimetableSlots WHERE id = ?;', [slot.id]);
-      } else if (split.before && !split.after) {
-        await db.runAsync(
-          'UPDATE TimetableSlots SET effective_from = ?, effective_to = ?, updated_at = ? WHERE id = ?;',
-          [split.before.effective_from, split.before.effective_to, nowIso, slot.id]
-        );
-      } else if (!split.before && split.after) {
-        await db.runAsync(
-          'UPDATE TimetableSlots SET effective_from = ?, effective_to = ?, updated_at = ? WHERE id = ?;',
-          [split.after.effective_from, split.after.effective_to, nowIso, slot.id]
-        );
-      } else {
-        await db.runAsync(
-          'UPDATE TimetableSlots SET effective_from = ?, effective_to = ?, updated_at = ? WHERE id = ?;',
-          [split.before!.effective_from, split.before!.effective_to, nowIso, slot.id]
-        );
-        await db.runAsync(
-          `INSERT INTO TimetableSlots (
-             class_id, day_of_week, period_num, end_period_num, start_minute, end_minute,
-             subject_id, effective_from, effective_to, attendance_units, needs_resolution, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
-          [
-            slot.class_id || generateClassId(),
-            slot.day_of_week,
-            slot.period_num,
-            slot.end_period_num ?? null,
-            slot.start_minute ?? null,
-            slot.end_minute ?? null,
-            slot.subject_id,
-            split.after!.effective_from,
-            split.after!.effective_to,
-            slot.attendance_units ?? 1,
-            slot.needs_resolution ?? 0,
-            slot.created_at || nowIso,
-            nowIso,
-          ]
-        );
-      }
-    };
-
-    for (const retired of plan.meetingsToRetire) {
-      await applyCutout(retired);
-    }
-
-    for (const move of plan.meetingsToVersion) {
-      await applyCutout(move.existing);
-      const subjectId = resolveSubjectId(move.subjectKeyOrId);
-      const preservedClassId = move.existing.class_id || generateClassId();
-      await db.runAsync(
-        `INSERT INTO TimetableSlots (
-           class_id, day_of_week, period_num, end_period_num, start_minute, end_minute,
-           subject_id, effective_from, effective_to, attendance_units, needs_resolution, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?);`,
-        [
-          preservedClassId,
-          move.incoming.day,
-          move.incoming.period_number,
-          move.incoming.end_period_number,
-          move.incoming.start_minute,
-          move.incoming.end_minute,
-          subjectId,
-          move.incoming.effective_from,
-          move.incoming.effective_to,
-          move.attendanceUnits,
-          nowIso,
-          nowIso,
-        ]
-      );
-    }
-
-    // Preserve explicitly reconciled single-date slices so marked historical occurrences stay in totals
-    for (const slice of plan.preserveMarkSlices) {
-      await db.runAsync(
-        `INSERT INTO TimetableSlots (
-           class_id, day_of_week, period_num, end_period_num, start_minute, end_minute,
-           subject_id, effective_from, effective_to, attendance_units, needs_resolution, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?);`,
-        [
-          slice.slot.class_id || generateClassId(),
-          slice.slot.day_of_week,
-          slice.slot.period_num,
-          slice.slot.end_period_num ?? null,
-          slice.slot.start_minute ?? null,
-          slice.slot.end_minute ?? null,
-          slice.slot.subject_id,
-          slice.date,
-          slice.date,
-          slice.slot.attendance_units ?? 1,
-          slice.slot.created_at || nowIso,
-          nowIso,
-        ]
-      );
-    }
-
-    for (const add of plan.meetingsToAdd) {
-      const subjectId = resolveSubjectId(add.subjectKeyOrId);
-      await db.runAsync(
-        `INSERT INTO TimetableSlots (
-           class_id, day_of_week, period_num, end_period_num, start_minute, end_minute,
-           subject_id, effective_from, effective_to, attendance_units, needs_resolution, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?);`,
-        [
-          generateClassId(),
-          add.incoming.day,
-          add.incoming.period_number,
-          add.incoming.end_period_number,
-          add.incoming.start_minute,
-          add.incoming.end_minute,
-          subjectId,
-          add.incoming.effective_from,
-          add.incoming.effective_to,
-          add.attendanceUnits,
-          nowIso,
-          nowIso,
-        ]
-      );
-    }
-  });
-
-  return {
-    createdSubjects: plan.subjectsToCreate.length,
-    addedSessions: plan.meetingsToAdd.length,
-    movedSessions: plan.meetingsToVersion.length,
-    retiredSessions: plan.meetingsToRetire.length,
-    keptSessions: plan.meetingsToKeep.length,
+  let result = {
+    createdSubjects: 0,
+    addedSessions: 0,
+    movedSessions: 0,
+    retiredSessions: 0,
+    keptSessions: 0,
   };
+  await db.withTransactionAsync(async () => {
+    result = await executeTimetableImportPlanWrites(db, plan);
+  });
+  return result;
+}
+
+function slotRevisionFingerprint(r: {
+  id: number;
+  class_id?: string | null;
+  subject_id: number;
+  day_of_week: string;
+  start_minute?: number | null;
+  end_minute?: number | null;
+  attendance_units?: number | null;
+  effective_from?: string | null;
+  effective_to?: string | null;
+}): string {
+  return [
+    r.id,
+    r.class_id ?? '',
+    r.subject_id,
+    r.day_of_week,
+    r.start_minute ?? '',
+    r.end_minute ?? '',
+    r.attendance_units ?? 1,
+    r.effective_from ?? '',
+    r.effective_to ?? '',
+  ].join(':');
+}
+
+export function getImportPlanFingerprint(plan: ImportPlan): string {
+  return JSON.stringify({
+    mode: plan.mode,
+    scope: [plan.scope.effectiveFrom, plan.scope.effectiveTo],
+    supersedeFuture: plan.supersedeFuture,
+    reconcileMarksMode: plan.reconcileMarksMode ?? '',
+    omittedDays: [...plan.omittedDays].sort(),
+    unreadableDays: [...plan.unreadableDays].sort(),
+    blockingErrors: [...plan.blockingErrors].sort(),
+    subjectsToCreate: plan.subjectsToCreate.map((s) => `${s.key}:${s.name}:${s.type}`).sort(),
+    aliasesToSave: plan.aliasesToSave.map((a) => `${a.aliasRaw}->${a.subjectId}`).sort(),
+    keeps: plan.meetingsToKeep
+      .map(
+        (k) =>
+          `${slotRevisionFingerprint(k.existing)}->${k.incoming.day}|${k.incoming.start_minute}-${k.incoming.end_minute}`
+      )
+      .sort(),
+    adds: plan.meetingsToAdd
+      .map(
+        (a) =>
+          `${a.incoming.day}|${a.incoming.start_minute}-${a.incoming.end_minute}|${a.subjectKeyOrId}|${a.attendanceUnits}|${a.incoming.effective_from ?? ''}-${a.incoming.effective_to ?? ''}`
+      )
+      .sort(),
+    versions: plan.meetingsToVersion
+      .map(
+        (m) =>
+          `${slotRevisionFingerprint(m.existing)}->${m.incoming.day}|${m.incoming.start_minute}-${m.incoming.end_minute}|${m.subjectKeyOrId}|${m.attendanceUnits}|${m.incoming.effective_from ?? ''}-${m.incoming.effective_to ?? ''}`
+      )
+      .sort(),
+    retires: plan.meetingsToRetire.map(slotRevisionFingerprint).sort(),
+    laterPlannedRevisions: plan.laterPlannedRevisions.map(slotRevisionFingerprint).sort(),
+    conflicts: plan.conflicts
+      .map(
+        (c) =>
+          `${c.incoming.index}:${c.incoming.day}:${c.incoming.start_minute}-${c.incoming.end_minute}:${slotRevisionFingerprint(c.conflict.existingRevision)}`
+      )
+      .sort(),
+    affectedMarks: plan.affectedMarks
+      .map(
+        (m) =>
+          `${m.exception.id}:${m.exception.date}:${m.exception.class_id ?? ''}:${m.exception.subject_id}:${m.exception.period_num}:${m.exception.units ?? 1}:${m.exception.start_minute ?? ''}-${m.exception.end_minute ?? ''}:${m.exception.status}`
+      )
+      .sort(),
+    preserveMarkSlices: plan.preserveMarkSlices
+      .map((p) => `${slotRevisionFingerprint(p.slot)}:${p.date}`)
+      .sort(),
+    discardExceptionIds: [...plan.discardExceptionIds].sort((a, b) => a - b),
+  });
 }
 
 /**
- * Revalidates the draft against live database state immediately before committing,
- * rejecting stale plans if concurrent edits introduced blocking errors or conflicts.
+ * Revalidates the draft against live database state and executes all writes
+ * inside one atomic SQLite transaction, rejecting stale plans on any drift.
  */
 export async function revalidateAndApplyTimetableImport(
   db: SQLiteDatabase,
   draftParams: Omit<
     PlanTimetableImportParams,
     'existingSubjects' | 'existingAliases' | 'existingSlots' | 'periodTimings' | 'exceptions'
-  >
+  >,
+  approvedPlan?: ImportPlan
 ): Promise<{
   createdSubjects: number;
   addedSessions: number;
@@ -1233,30 +1361,49 @@ export async function revalidateAndApplyTimetableImport(
   retiredSessions: number;
   keptSessions: number;
 }> {
-  const [existingSubjects, existingAliases, existingSlots, periodTimings, exceptions] =
-    await Promise.all([
-      getAllSubjects(db),
-      getSubjectAliases(db),
-      getAllSlots(db),
-      getAllPeriodTimingTemplates(db),
-      getExceptionsBetween(db, '1900-01-01', '2999-12-31'),
-    ]);
+  let result = {
+    createdSubjects: 0,
+    addedSessions: 0,
+    movedSessions: 0,
+    retiredSessions: 0,
+    keptSessions: 0,
+  };
 
-  const freshPlan = planTimetableImport({
-    ...draftParams,
-    existingSubjects,
-    existingAliases,
-    existingSlots,
-    periodTimings,
-    exceptions,
+  await db.withTransactionAsync(async () => {
+    const [existingSubjects, existingAliases, existingSlots, periodTimings, exceptions] =
+      await Promise.all([
+        getAllSubjects(db),
+        getSubjectAliases(db),
+        getAllSlots(db),
+        getAllPeriodTimingTemplates(db),
+        getExceptionsBetween(db, '1900-01-01', '2999-12-31'),
+      ]);
+
+    const freshPlan = planTimetableImport({
+      ...draftParams,
+      existingSubjects,
+      existingAliases,
+      existingSlots,
+      periodTimings,
+      exceptions,
+    });
+
+    if (!freshPlan.canConfirm) {
+      throw new Error(
+        freshPlan.blockingErrors[0] ||
+          'Schedule changed while reviewing. Re-review the import before saving.'
+      );
+    }
+
+    if (
+      approvedPlan &&
+      getImportPlanFingerprint(freshPlan) !== getImportPlanFingerprint(approvedPlan)
+    ) {
+      throw new PlanStaleError(freshPlan);
+    }
+
+    result = await executeTimetableImportPlanWrites(db, freshPlan);
   });
 
-  if (!freshPlan.canConfirm) {
-    throw new Error(
-      freshPlan.blockingErrors[0] ||
-        'Schedule changed while reviewing. Re-review the import before saving.'
-    );
-  }
-
-  return applyTimetableImportPlan(db, freshPlan);
+  return result;
 }

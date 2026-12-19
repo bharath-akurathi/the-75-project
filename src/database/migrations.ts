@@ -1,6 +1,6 @@
 /**
  * The 75 Project — Database Migrations
- * Incremental transactional migrations through Schema v6.
+ * Incremental transactional migrations through Schema v7.
  */
 
 import type { SQLiteDatabase } from 'expo-sqlite';
@@ -345,6 +345,7 @@ export async function migrateDatabase(db: SQLiteDatabase): Promise<void> {
       await ensureColumn(db, 'TimetableSlots', 'start_minute', 'INTEGER');
       await ensureColumn(db, 'TimetableSlots', 'end_minute', 'INTEGER');
       await ensureColumn(db, 'TimetableSlots', 'attendance_units', 'INTEGER NOT NULL DEFAULT 1');
+      await ensureColumn(db, 'TimetableSlots', 'needs_resolution', 'INTEGER NOT NULL DEFAULT 0');
       await ensureColumn(db, 'TimetableSlots', 'created_at', "TEXT NOT NULL DEFAULT ''");
       await ensureColumn(db, 'TimetableSlots', 'updated_at', "TEXT NOT NULL DEFAULT ''");
 
@@ -400,12 +401,12 @@ export async function migrateDatabase(db: SQLiteDatabase): Promise<void> {
             ? sl.end_minute
             : (defaultTimingMap.get(endP)?.endMin ?? null);
 
-        const hasInvalidInterval =
+        const hasValidInterval =
           startMin !== null &&
           endMin !== null &&
-          !validateTimeInterval(startMin, endMin).valid;
+          validateTimeInterval(startMin, endMin).valid;
 
-        const needsResolution = hasInvalidInterval ? 1 : (sl.needs_resolution ?? 0);
+        const needsResolution = !hasValidInterval ? 1 : (sl.needs_resolution ?? 0);
         const units = sl.attendance_units > 0 ? sl.attendance_units : 1;
         const createdAt = sl.created_at || nowIso;
         const updatedAt = sl.updated_at || nowIso;
@@ -552,6 +553,128 @@ export async function migrateDatabase(db: SQLiteDatabase): Promise<void> {
       await assertRequiredColumns(db, 'TimetableSlots', REQUIRED_TIMETABLE_SLOT_COLUMNS_V6);
       await assertRequiredColumns(db, 'DailyExceptions', REQUIRED_DAILY_EXCEPTION_COLUMNS_V6);
       await db.execAsync('PRAGMA user_version = 6;');
+    });
+  }
+
+  if (currentVersion < 7) {
+    await db.withTransactionAsync(async () => {
+      const nowIso = new Date().toISOString();
+      const timings = await db.getAllAsync<{
+        day_of_week: string | null;
+        period_num: number;
+        start_time: string;
+        end_time: string;
+        start_minute: number | null;
+        end_minute: number | null;
+      }>('SELECT day_of_week, period_num, start_time, end_time, start_minute, end_minute FROM PeriodTimings;');
+
+      const scopedTimingMap = new Map<string, { startMin: number; endMin: number }>();
+      for (const t of timings) {
+        const sMin = t.start_minute ?? parseClockTimeToMinutes(t.start_time, false);
+        const eMin = t.end_minute ?? parseClockTimeToMinutes(t.end_time, true);
+        if (sMin !== null && eMin !== null && validateTimeInterval(sMin, eMin).valid) {
+          scopedTimingMap.set(`${t.day_of_week ?? ''}::${t.period_num}`, { startMin: sMin, endMin: eMin });
+        }
+      }
+
+      const slots = await db.getAllAsync<{
+        id: number;
+        class_id: string;
+        subject_id: number;
+        day_of_week: string;
+        period_num: number;
+        end_period_num: number | null;
+        start_minute: number | null;
+        end_minute: number | null;
+        effective_from: string | null;
+        effective_to: string | null;
+        needs_resolution: number;
+      }>(
+        `SELECT id, class_id, subject_id, day_of_week, period_num, end_period_num,
+                start_minute, end_minute, effective_from, effective_to, needs_resolution
+         FROM TimetableSlots ORDER BY id ASC;`
+      );
+
+      const pendingExceptions = await db.getAllAsync<{
+        id: number;
+        date: string;
+        class_id: string | null;
+        subject_id: number;
+        start_minute: number | null;
+        end_minute: number | null;
+      }>(
+        `SELECT id, date, class_id, subject_id, start_minute, end_minute
+         FROM DailyExceptions
+         WHERE class_id IS NOT NULL AND (start_minute IS NULL OR end_minute IS NULL);`
+      );
+
+      for (const sl of slots) {
+        let startMin = sl.start_minute;
+        let endMin = sl.end_minute;
+        const endP =
+          sl.end_period_num != null && sl.end_period_num > sl.period_num
+            ? sl.end_period_num
+            : sl.period_num;
+
+        if ((startMin === null || startMin === undefined) && sl.period_num > 0) {
+          startMin =
+            scopedTimingMap.get(`${sl.day_of_week}::${sl.period_num}`)?.startMin ??
+            scopedTimingMap.get(`::${sl.period_num}`)?.startMin ??
+            null;
+        }
+        if ((endMin === null || endMin === undefined) && endP > 0) {
+          endMin =
+            scopedTimingMap.get(`${sl.day_of_week}::${endP}`)?.endMin ??
+            scopedTimingMap.get(`::${endP}`)?.endMin ??
+            null;
+        }
+
+        const hasValidInterval =
+          startMin !== null &&
+          startMin !== undefined &&
+          endMin !== null &&
+          endMin !== undefined &&
+          validateTimeInterval(startMin, endMin).valid;
+
+        const nextNeedsResolution = !hasValidInterval ? 1 : (sl.needs_resolution ?? 0);
+        if (
+          startMin !== sl.start_minute ||
+          endMin !== sl.end_minute ||
+          nextNeedsResolution !== (sl.needs_resolution ?? 0)
+        ) {
+          await db.runAsync(
+            `UPDATE TimetableSlots
+             SET start_minute = ?, end_minute = ?, needs_resolution = ?, updated_at = ?
+             WHERE id = ?;`,
+            [startMin ?? null, endMin ?? null, nextNeedsResolution, nowIso, sl.id]
+          );
+        }
+
+        if (sl.class_id && hasValidInterval) {
+          for (const ex of pendingExceptions) {
+            if (ex.class_id !== sl.class_id || ex.subject_id !== sl.subject_id) continue;
+            if (sl.effective_from && ex.date < sl.effective_from) continue;
+            if (sl.effective_to && ex.date > sl.effective_to) continue;
+            const parsedExDate = parseLocalIsoDate(ex.date);
+            if (isNaN(parsedExDate.getTime())) continue;
+            if (JS_DAYS[parsedExDate.getDay()] !== sl.day_of_week) continue;
+
+            await db.runAsync(
+              `UPDATE DailyExceptions
+               SET start_minute = COALESCE(start_minute, ?),
+                   end_minute = COALESCE(end_minute, ?)
+               WHERE id = ?;`,
+              [startMin!, endMin!, ex.id]
+            );
+            ex.start_minute = ex.start_minute ?? startMin!;
+            ex.end_minute = ex.end_minute ?? endMin!;
+          }
+        }
+      }
+
+      await assertRequiredColumns(db, 'TimetableSlots', REQUIRED_TIMETABLE_SLOT_COLUMNS_V6);
+      await assertRequiredColumns(db, 'DailyExceptions', REQUIRED_DAILY_EXCEPTION_COLUMNS_V6);
+      await db.execAsync('PRAGMA user_version = 7;');
     });
   }
 

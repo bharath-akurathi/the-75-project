@@ -251,9 +251,38 @@ describe('csvExport', () => {
           },
         ],
         periodTimings: [{ id: 1, period_num: 1, start_time: '10:00', end_time: '11:30' }],
+        periodTimingTemplates: [
+          {
+            id: 1,
+            day_of_week: null,
+            period_num: 1,
+            start_time: '10:00',
+            end_time: '11:30',
+            start_minute: 600,
+            end_minute: 690,
+          },
+          {
+            id: 2,
+            day_of_week: 'Saturday',
+            period_num: 1,
+            start_time: '09:00',
+            end_time: '10:30',
+            start_minute: 540,
+            end_minute: 630,
+          },
+        ],
+        subjectAliases: [
+          {
+            id: 5,
+            alias_normalized: 'os',
+            subject_id: 1,
+            created_at: '2026-08-01T00:00:00.000Z',
+          },
+        ],
         slots: [
           {
             id: 10,
+            class_id: 'cls_os_mon',
             day_of_week: 'Monday',
             period_num: 1,
             end_period_num: null,
@@ -265,7 +294,19 @@ describe('csvExport', () => {
           },
         ],
         examPeriods: [{ id: 2, name: 'Midterms', start_date: '2026-10-10', end_date: '2026-10-15' }],
-        exceptions: [{ id: 3, date: '2026-12-14', period_num: 1, subject_id: 1, status: 'absent' }],
+        exceptions: [
+          {
+            id: 3,
+            class_id: 'cls_os_mon',
+            date: '2026-12-14',
+            period_num: 1,
+            start_minute: 600,
+            end_minute: 690,
+            units: 2,
+            subject_id: 1,
+            status: 'absent',
+          },
+        ],
         manualAdjustments: [
           {
             id: 4,
@@ -310,12 +351,19 @@ describe('csvExport', () => {
       expect(csv).toContain('1,Operating Systems,theory,5,4,1,80.00,0,0,0,0');
       expect(csv).toContain('## PERIOD TIMINGS');
       expect(csv).toContain('1,10:00,11:30');
+      expect(csv).toContain('## PERIOD TIMING TEMPLATES');
+      expect(csv).toContain('1,,1,10:00,11:30,600,690');
+      expect(csv).toContain('2,Saturday,1,09:00,10:30,540,630');
+      expect(csv).toContain('## SUBJECT ALIASES');
+      expect(csv).toContain('5,os,1,Operating Systems,theory,2026-08-01T00:00:00.000Z');
       expect(csv).toContain('## TIMETABLE SLOTS');
       expect(csv).toContain('10,Monday,1,,1,Operating Systems,theory,,');
       expect(csv).toContain('## EXAM PERIODS');
       expect(csv).toContain('2,Midterms,2026-10-10,2026-10-15');
       expect(csv).toContain('## DAILY EXCEPTIONS');
       expect(csv).toContain('3,2026-12-14,1,1,Operating Systems,absent');
+      expect(csv).toContain('## DAILY EXCEPTION DETAILS');
+      expect(csv).toContain('3,cls_os_mon,2026-12-14,1,10:00,11:30,600,690,2,1,Operating Systems,absent');
       expect(csv).toContain('## MANUAL ADJUSTMENTS');
       expect(csv).toContain('4,1,Operating Systems,theory,2026-12-15,Tuesday,Added Held (Absent),1,0,Extra tutorial');
       expect(csv).toContain('## CLASS ATTENDANCE LOG');

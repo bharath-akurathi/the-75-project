@@ -92,6 +92,68 @@ export function doesRevisionOverlapRange(
   return true;
 }
 
+export function intersectRevisionWithScope(
+  existingFrom: string | null | undefined,
+  existingTo: string | null | undefined,
+  scopeFrom: string | null,
+  scopeTo: string | null
+): { effectiveFrom: string | null; effectiveTo: string | null; hasOverlap: boolean } {
+  const normExFrom = existingFrom ?? null;
+  const normExTo = existingTo ?? null;
+
+  const effectiveFrom =
+    normExFrom && scopeFrom
+      ? normExFrom > scopeFrom
+        ? normExFrom
+        : scopeFrom
+      : normExFrom || scopeFrom || null;
+
+  const effectiveTo =
+    normExTo && scopeTo
+      ? normExTo < scopeTo
+        ? normExTo
+        : scopeTo
+      : normExTo || scopeTo || null;
+
+  const hasOverlap = !(effectiveFrom && effectiveTo && effectiveFrom > effectiveTo);
+  return { effectiveFrom, effectiveTo, hasOverlap };
+}
+
+/**
+ * Intersects an edit scope with an existing revision's boundaries unless
+ * extendBounds is explicitly requested.
+ */
+export function clampScopeToRevision(
+  scope: ScheduleScopeSpec,
+  existing: Pick<ScheduleRevision, 'effective_from' | 'effective_to'>,
+  extendBounds = false
+): ScheduleScopeSpec {
+  if (extendBounds) {
+    return scope;
+  }
+  if (scope.type === 'whole_semester') {
+    return {
+      ...scope,
+      effectiveFrom: existing.effective_from ?? null,
+      effectiveTo: existing.effective_to ?? null,
+    };
+  }
+  const inter = intersectRevisionWithScope(
+    existing.effective_from,
+    existing.effective_to,
+    scope.effectiveFrom,
+    scope.effectiveTo
+  );
+  if (!inter.hasOverlap) {
+    throw new Error('Selected date range does not overlap this class revision.');
+  }
+  return {
+    ...scope,
+    effectiveFrom: inter.effectiveFrom,
+    effectiveTo: inter.effectiveTo,
+  };
+}
+
 export interface SplitRevisionResult {
   before: { effective_from: string | null; effective_to: string | null } | null;
   after: { effective_from: string | null; effective_to: string | null } | null;

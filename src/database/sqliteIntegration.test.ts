@@ -504,10 +504,10 @@ describe('A1-A5 Attendance Regression Suite (real SQLite)', () => {
 
       jest.restoreAllMocks();
 
-      // Retry succeeds, reaches user_version=6, repairs missing columns, deduplicates active slots, and keeps single exam
+      // Retry succeeds, reaches user_version=7, repairs missing columns, deduplicates active slots, and keeps single exam
       await migrateDatabase(db);
       await migrateDatabase(db); // Idempotent re-run
-      expect((await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version;'))?.user_version).toBe(6);
+      expect((await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version;'))?.user_version).toBe(7);
       expect(await db.getAllAsync('SELECT * FROM ExamPeriods;')).toHaveLength(1);
       expect(await db.getAllAsync('SELECT * FROM TimetableSlots;')).toHaveLength(1);
       expect(await db.getAllAsync('SELECT * FROM Subjects;')).toEqual([
@@ -549,6 +549,8 @@ describe('A1-A5 Attendance Regression Suite (real SQLite)', () => {
           start_time TEXT NOT NULL,
           end_time TEXT NOT NULL
         );
+        INSERT INTO PeriodTimings (period_num, start_time, end_time) VALUES (1, '09:00', '10:00');
+        INSERT INTO PeriodTimings (period_num, start_time, end_time) VALUES (2, '10:00', '11:00');
         CREATE TABLE TimetableSlots (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           day_of_week TEXT NOT NULL,
@@ -580,7 +582,7 @@ describe('A1-A5 Attendance Regression Suite (real SQLite)', () => {
       `);
 
       await migrateDatabase(db);
-      expect((await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version;'))?.user_version).toBe(6);
+      expect((await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version;'))?.user_version).toBe(7);
 
       const slots = await getAllSlots(db);
       // Duplicate Subject C on Mon P2 deduplicated to 1; conflicting Subject A and Subject B on Mon P1 both preserved
@@ -665,7 +667,7 @@ describe('A1-A5 Attendance Regression Suite (real SQLite)', () => {
       const tueSlot = (await getAllSlots(db)).find((s) => s.id === tueSlotId)!;
       expect(tueSlot.effective_from).toBeNull();
 
-      // And whole-semester deletion after prospective replacement deletes all historical versions
+      // Whole-semester deletion removes only that logical class while preserving historical Subject C
       await addSlot(db, 'Wednesday', 1, idB, {
         effectiveFrom: '2026-12-16',
         onConflict: 'replace_prospective',
@@ -676,7 +678,9 @@ describe('A1-A5 Attendance Regression Suite (real SQLite)', () => {
       expect(latestWedB.id).not.toBe(slotBId);
       await deleteSlotWholeSemester(db, latestWedB.id);
       const wedAfterDelete = (await getAllSlots(db)).filter((s) => s.day_of_week === 'Wednesday');
-      expect(wedAfterDelete).toHaveLength(0);
+      expect(wedAfterDelete.map((s) => s.subject_id)).toEqual([idC]);
+      await deleteSlotWholeSemester(db, slotCId);
+      expect((await getAllSlots(db)).filter((s) => s.day_of_week === 'Wednesday')).toHaveLength(0);
     } finally {
       db.close();
     }
@@ -768,6 +772,8 @@ describe('A1-A5 Attendance Regression Suite (real SQLite)', () => {
           start_time TEXT NOT NULL,
           end_time TEXT NOT NULL
         );
+        INSERT INTO PeriodTimings (period_num, start_time, end_time) VALUES (1, '09:00', '10:00');
+        INSERT INTO PeriodTimings (period_num, start_time, end_time) VALUES (2, '10:00', '11:00');
         CREATE TABLE TimetableSlots (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           day_of_week TEXT NOT NULL,

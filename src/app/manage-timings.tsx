@@ -171,11 +171,17 @@ export default function ManageTimingsScreen() {
   };
 
   const parsedDelta = Number(shiftDeltaText.trim());
-  const shiftScope = (() => {
+  const { shiftScope, shiftScopeError } = (() => {
     try {
-      return resolveScopeDates(shiftScopeType, formatDate(new Date()), shiftStart, shiftEnd);
-    } catch {
-      return { type: shiftScopeType, effectiveFrom: null, effectiveTo: null };
+      return {
+        shiftScope: resolveScopeDates(shiftScopeType, formatDate(new Date()), shiftStart, shiftEnd),
+        shiftScopeError: null as string | null,
+      };
+    } catch (err: unknown) {
+      return {
+        shiftScope: null,
+        shiftScopeError: err instanceof Error ? err.message : 'Invalid shift date scope.',
+      };
     }
   })();
 
@@ -189,15 +195,16 @@ export default function ManageTimingsScreen() {
     needs_resolution: s.needs_resolution ?? 0,
   }));
 
-  const shiftPlan = Number.isInteger(parsedDelta) && parsedDelta !== 0
-    ? validateShiftAllPeriods({
-        weekdays: shiftDays,
-        effectiveFrom: shiftScope.effectiveFrom,
-        effectiveTo: shiftScope.effectiveTo,
-        deltaMinutes: parsedDelta,
-        allRevisions: asRevisions,
-      })
-    : null;
+  const shiftPlan =
+    !shiftScopeError && shiftScope && Number.isInteger(parsedDelta) && parsedDelta !== 0
+      ? validateShiftAllPeriods({
+          weekdays: shiftDays,
+          effectiveFrom: shiftScope.effectiveFrom,
+          effectiveTo: shiftScope.effectiveTo,
+          deltaMinutes: parsedDelta,
+          allRevisions: asRevisions,
+        })
+      : null;
 
   const toggleShiftDay = (day: string) => {
     setShiftDays((prev) =>
@@ -206,10 +213,11 @@ export default function ManageTimingsScreen() {
   };
 
   const handleApplyShift = async () => {
-    if (!shiftPlan || !shiftPlan.valid) {
+    if (shiftScopeError || !shiftScope || !shiftPlan || !shiftPlan.valid) {
       Alert.alert(
         'Cannot Shift',
-        shiftPlan?.boundaryErrors[0] ||
+        shiftScopeError ||
+          shiftPlan?.boundaryErrors[0] ||
           (shiftPlan?.conflicts.length ? 'Resolve overlapping conflicts first.' : 'Enter a valid non-zero minute offset.')
       );
       return;
@@ -360,6 +368,12 @@ export default function ManageTimingsScreen() {
               placeholderTextColor={Colors.dark.textMuted}
             />
           </View>
+
+          {shiftScopeError && (
+            <View style={styles.warnBox}>
+              <Text style={styles.warnText}>• {shiftScopeError}</Text>
+            </View>
+          )}
 
           {shiftPlan && shiftPlan.boundaryErrors.length > 0 && (
             <View style={styles.warnBox}>

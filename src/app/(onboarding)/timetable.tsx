@@ -32,11 +32,14 @@ import { validateTimetableJson, type ValidatedTimetableData } from '@/utils/json
 import { JsonPasteModal, type PlannedImportSubmit } from '@/components/JsonPasteModal';
 import { ImportReviewModal } from '@/components/ImportReviewModal';
 import {
+  PlanStaleError,
   planTimetableImport,
   revalidateAndApplyTimetableImport,
   type ImportPlan,
+  type ReconcileMarksMode,
   type SubjectResolutionChoice,
 } from '@/services/timetableImport';
+import type { ValidWeekday } from '@/utils/timeHelpers';
 import { Colors } from '@/theme/colors';
 import { Typography } from '@/theme/typography';
 import { Spacing, BorderRadius } from '@/theme/spacing';
@@ -52,6 +55,9 @@ export default function TimetableScreen() {
     data: ValidatedTimetableData;
     submit: PlannedImportSubmit;
     resolvedSubjectsMap: Record<string, SubjectResolutionChoice>;
+    resolvedMeetingsMap: Record<number, number | 'new'>;
+    confirmedFreeDays: ValidWeekday[];
+    reconcileMarksMode?: ReconcileMarksMode;
     plan: ImportPlan;
   } | null>(null);
   const [subjects, setSubjects] = useState<Subject[]>([]);
@@ -80,7 +86,10 @@ export default function TimetableScreen() {
 
   const buildOnboardingPlan = async (
     data: ValidatedTimetableData,
-    resolvedSubjectsMap: Record<string, SubjectResolutionChoice>
+    resolvedSubjectsMap: Record<string, SubjectResolutionChoice>,
+    resolvedMeetingsMap: Record<number, number | 'new'>,
+    confirmedFreeDays: ValidWeekday[],
+    reconcileMarksMode?: ReconcileMarksMode
   ) => {
     const [allSubjs, aliases, allSlots, timings, exceptions] = await Promise.all([
       getAllSubjects(db),
@@ -101,6 +110,9 @@ export default function TimetableScreen() {
       periodTimings: timings,
       exceptions,
       resolvedSubjectsMap,
+      resolvedMeetingsMap,
+      confirmedFreeDays,
+      reconcileMarksMode,
     });
   };
 
@@ -110,12 +122,15 @@ export default function TimetableScreen() {
       Alert.alert('Invalid JSON', result.error || 'Unknown error');
       return;
     }
-    const plan = await buildOnboardingPlan(result.data, {});
+    const plan = await buildOnboardingPlan(result.data, {}, {}, []);
     setShowJsonModal(false);
     setImportDraft({
       data: result.data,
       submit,
       resolvedSubjectsMap: {},
+      resolvedMeetingsMap: {},
+      confirmedFreeDays: [],
+      reconcileMarksMode: undefined,
       plan,
     });
   };
@@ -123,13 +138,20 @@ export default function TimetableScreen() {
   const handleConfirmOnboardingPlan = async () => {
     if (!importDraft) return;
     try {
-      const res = await revalidateAndApplyTimetableImport(db, {
-        data: importDraft.data,
-        mode: 'merge',
-        scope: { type: 'whole_semester', effectiveFrom: null, effectiveTo: null },
-        supersedeFuture: false,
-        resolvedSubjectsMap: importDraft.resolvedSubjectsMap,
-      });
+      const res = await revalidateAndApplyTimetableImport(
+        db,
+        {
+          data: importDraft.data,
+          mode: 'merge',
+          scope: { type: 'whole_semester', effectiveFrom: null, effectiveTo: null },
+          supersedeFuture: false,
+          resolvedSubjectsMap: importDraft.resolvedSubjectsMap,
+          resolvedMeetingsMap: importDraft.resolvedMeetingsMap,
+          confirmedFreeDays: importDraft.confirmedFreeDays,
+          reconcileMarksMode: importDraft.reconcileMarksMode,
+        },
+        importDraft.plan
+      );
       setImportDraft(null);
       await refreshData();
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
@@ -138,6 +160,11 @@ export default function TimetableScreen() {
         `Created ${res.createdSubjects} subject(s) and added ${res.addedSessions} class(es).`
       );
     } catch (error) {
+      if (error instanceof PlanStaleError) {
+        setImportDraft({ ...importDraft, plan: error.freshPlan });
+        Alert.alert('Plan Changed — Review Updates', error.message);
+        return;
+      }
       const message =
         error instanceof Error ? error.message : 'Failed to import timetable. Please try again.';
       Alert.alert('Import Error', message);
@@ -163,6 +190,19 @@ export default function TimetableScreen() {
       return;
     }
 
+    const timings = await getAllPeriodTimingTemplates(db);
+    const matchingTiming =
+      timings.find((t) => t.day_of_week === newDay && t.period_num === periodNum) ??
+      timings.find((t) => t.day_of_week == null && t.period_num === periodNum);
+    if (timings.length > 0 && !matchingTiming) {
+      Alert.alert(
+        'Period Not Configured',
+        `Period ${periodNum} is not configured in Period Timings. Add it in Period Timings first.`
+      );
+      return;
+    }
+
+    let createdNewSubjectId: number | null = null;
     try {
       let subjectId: number;
       const existing = subjects.find(
@@ -172,6 +212,7 @@ export default function TimetableScreen() {
         subjectId = existing.id;
       } else {
         subjectId = await addSubject(db, trimmedSubject);
+        createdNewSubjectId = subjectId;
       }
 
       await addSlot(db, newDay, periodNum, subjectId);
@@ -180,6 +221,9 @@ export default function TimetableScreen() {
       setNewPeriod('');
       Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     } catch (error) {
+      if (createdNewSubjectId !== null) {
+        await db.runAsync('DELETE FROM Subjects WHERE id = ?;', [createdNewSubjectId]).catch(() => {});
+      }
       if (error instanceof SlotConflictError) {
         Alert.alert(
           'Period Already Occupied',
@@ -189,24 +233,31 @@ export default function TimetableScreen() {
             {
               text: 'Replace',
               onPress: async () => {
-                const refreshedSubjects = await getAllSubjects(db);
-                const target = refreshedSubjects.find(
-                  (s) => s.name.toLowerCase() === trimmedSubject.toLowerCase()
-                );
-                const subjectId = target ? target.id : await addSubject(db, trimmedSubject);
-                await addSlot(db, newDay, periodNum, subjectId, {
-                  onConflict: 'replace_retrospective',
-                });
-                await refreshData();
-                setNewSubject('');
-                setNewPeriod('');
+                try {
+                  const refreshedSubjects = await getAllSubjects(db);
+                  const target = refreshedSubjects.find(
+                    (s) => s.name.toLowerCase() === trimmedSubject.toLowerCase()
+                  );
+                  const subjectId = target ? target.id : await addSubject(db, trimmedSubject);
+                  await addSlot(db, newDay, periodNum, subjectId, {
+                    onConflict: 'replace_retrospective',
+                  });
+                  await refreshData();
+                  setNewSubject('');
+                  setNewPeriod('');
+                } catch (replaceErr) {
+                  Alert.alert(
+                    'Error',
+                    replaceErr instanceof Error ? replaceErr.message : 'Failed to replace slot.'
+                  );
+                }
               },
             },
           ]
         );
         return;
       }
-      Alert.alert('Error', 'Failed to add slot.');
+      Alert.alert('Error', error instanceof Error ? error.message : 'Failed to add slot.');
     }
   };
 
@@ -356,10 +407,52 @@ export default function TimetableScreen() {
         onResolveSubject={async (k, c) => {
           if (!importDraft) return;
           const nextMap = { ...importDraft.resolvedSubjectsMap, [k]: c };
-          const nextPlan = await buildOnboardingPlan(importDraft.data, nextMap);
+          const nextPlan = await buildOnboardingPlan(
+            importDraft.data,
+            nextMap,
+            importDraft.resolvedMeetingsMap,
+            importDraft.confirmedFreeDays,
+            importDraft.reconcileMarksMode
+          );
           setImportDraft({ ...importDraft, resolvedSubjectsMap: nextMap, plan: nextPlan });
         }}
-        onResolveMeeting={() => {}}
+        onResolveMeeting={async (idx, target) => {
+          if (!importDraft) return;
+          const nextMap = { ...importDraft.resolvedMeetingsMap, [idx]: target };
+          const nextPlan = await buildOnboardingPlan(
+            importDraft.data,
+            importDraft.resolvedSubjectsMap,
+            nextMap,
+            importDraft.confirmedFreeDays,
+            importDraft.reconcileMarksMode
+          );
+          setImportDraft({ ...importDraft, resolvedMeetingsMap: nextMap, plan: nextPlan });
+        }}
+        onConfirmFreeDay={async (day) => {
+          if (!importDraft) return;
+          const nextDays = importDraft.confirmedFreeDays.includes(day)
+            ? importDraft.confirmedFreeDays
+            : [...importDraft.confirmedFreeDays, day];
+          const nextPlan = await buildOnboardingPlan(
+            importDraft.data,
+            importDraft.resolvedSubjectsMap,
+            importDraft.resolvedMeetingsMap,
+            nextDays,
+            importDraft.reconcileMarksMode
+          );
+          setImportDraft({ ...importDraft, confirmedFreeDays: nextDays, plan: nextPlan });
+        }}
+        onSelectReconcileMarks={async (mode) => {
+          if (!importDraft) return;
+          const nextPlan = await buildOnboardingPlan(
+            importDraft.data,
+            importDraft.resolvedSubjectsMap,
+            importDraft.resolvedMeetingsMap,
+            importDraft.confirmedFreeDays,
+            mode
+          );
+          setImportDraft({ ...importDraft, reconcileMarksMode: mode, plan: nextPlan });
+        }}
         onSwitchToMerge={() => {}}
         onConfirm={() => void handleConfirmOnboardingPlan()}
         onCancel={() => setImportDraft(null)}

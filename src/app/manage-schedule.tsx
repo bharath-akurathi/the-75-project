@@ -24,21 +24,22 @@ import Ionicons from '@expo/vector-icons/Ionicons';
 import * as Haptics from 'expo-haptics';
 import {
   addSlot,
-  countExceptionsForClassInRange,
-  deleteSlotWholeSemester,
   getAllPeriodTimings,
   getAllSlots,
   getAllSubjects,
   getPreferences,
   getSlotsForDay,
+  ReconciliationRequiredError,
   resolveScheduleConflictAtomic,
   resolveSlotConflict,
   retireSlotInScope,
   updateSlotRevision,
+  type DailyException,
   type PeriodTiming,
   type Subject,
   type TimetableSlotWithSubject,
 } from '@/database/queries';
+import type { ReconcileMarksMode } from '@/services/timetableImport';
 import { DateScopePicker } from '@/components/DateScopePicker';
 import { ConflictResolutionModal } from '@/components/ConflictResolutionModal';
 import {
@@ -48,6 +49,7 @@ import {
   type IntervalConflict,
 } from '@/services/conflictResolver';
 import {
+  clampScopeToRevision,
   resolveScopeDates,
   sortAndNumberDayRevisions,
   type EditScopeType,
@@ -110,6 +112,13 @@ export default function ManageScheduleScreen() {
       scope: ReturnType<typeof resolveScopeDates>;
       editingSlotId: number | null;
     };
+  } | null>(null);
+
+  // Reconciliation modal state (Bug 4)
+  const [reconcilePrompt, setReconcilePrompt] = useState<{
+    affectedMarks: DailyException[];
+    actionLabel: string;
+    onApply: (mode: ReconcileMarksMode) => Promise<void>;
   } | null>(null);
 
   const loadSchedule = useCallback(async () => {
@@ -209,14 +218,27 @@ export default function ManageScheduleScreen() {
       return;
     }
 
+    let effectiveScope = scope;
+    if (editingSlot) {
+      try {
+        effectiveScope = clampScopeToRevision(scope, editingSlot);
+      } catch (err: unknown) {
+        Alert.alert(
+          'Invalid Scope',
+          err instanceof Error ? err.message : 'Selected date range does not overlap this class revision.'
+        );
+        return;
+      }
+    }
+
     const excludeSet = new Set<number>(editingSlot ? [editingSlot.id] : []);
     const conflicts = detectIntervalConflicts(
       {
         day_of_week: formDay,
         start_minute: startMin,
         end_minute: endMin,
-        effective_from: scope.effectiveFrom,
-        effective_to: scope.effectiveTo,
+        effective_from: effectiveScope.effectiveFrom,
+        effective_to: effectiveScope.effectiveTo,
       },
       asRevisions,
       excludeSet
@@ -231,8 +253,8 @@ export default function ManageScheduleScreen() {
           subjectName: subjName,
           start_minute: startMin,
           end_minute: endMin,
-          effective_from: scope.effectiveFrom,
-          effective_to: scope.effectiveTo,
+          effective_from: effectiveScope.effectiveFrom,
+          effective_to: effectiveScope.effectiveTo,
         },
         firstConflict,
         asRevisions,
@@ -247,59 +269,38 @@ export default function ManageScheduleScreen() {
           startMinute: startMin,
           endMinute: endMin,
           units,
-          scope,
+          scope: effectiveScope,
           editingSlotId: editingSlot?.id ?? null,
         },
       });
       return;
     }
 
-    const finishSave = async () => {
-      await commitSlotSave({
-        dayOfWeek: formDay,
-        subjectId: formSubjectId,
-        startMinute: startMin,
-        endMinute: endMin,
-        units,
-        scope,
-        editingSlotId: editingSlot?.id ?? null,
-        replaceConflicts: false,
-      });
-    };
-
-    if (editingSlot && formSubjectId !== editingSlot.subject_id) {
-      const affected = await countExceptionsForClassInRange(
-        db,
-        editingSlot.class_id,
-        scope.type === 'whole_semester' ? editingSlot.effective_from : scope.effectiveFrom,
-        scope.type === 'whole_semester' ? editingSlot.effective_to : scope.effectiveTo
-      );
-      if (affected.length > 0) {
-        Alert.alert(
-          'Subject Replacement Impact',
-          `Changing ${editingSlot.subject_name} to a different subject does NOT transfer its ${affected.length} attendance mark(s) (${scope.type === 'whole_semester' ? 'they will be removed' : 'they remain on earlier dates'}). Continue?`,
-          [
-            { text: 'Cancel', style: 'cancel' },
-            { text: 'Continue', onPress: () => void finishSave() },
-          ]
-        );
-        return;
-      }
-    }
-
-    await finishSave();
+    await commitSlotSave({
+      dayOfWeek: formDay,
+      subjectId: formSubjectId,
+      startMinute: startMin,
+      endMinute: endMin,
+      units,
+      scope: effectiveScope,
+      editingSlotId: editingSlot?.id ?? null,
+      replaceConflicts: false,
+    });
   };
 
-  const commitSlotSave = async (params: {
-    dayOfWeek: string;
-    subjectId: number;
-    startMinute: number;
-    endMinute: number;
-    units: number;
-    scope: ReturnType<typeof resolveScopeDates>;
-    editingSlotId: number | null;
-    replaceConflicts: boolean;
-  }) => {
+  const commitSlotSave = async (
+    params: {
+      dayOfWeek: string;
+      subjectId: number;
+      startMinute: number;
+      endMinute: number;
+      units: number;
+      scope: ReturnType<typeof resolveScopeDates>;
+      editingSlotId: number | null;
+      replaceConflicts: boolean;
+    },
+    reconcileMode?: ReconcileMarksMode
+  ) => {
     try {
       if (params.editingSlotId !== null) {
         await updateSlotRevision(
@@ -312,7 +313,11 @@ export default function ManageScheduleScreen() {
             endMinute: params.endMinute,
             attendanceUnits: params.units,
           },
-          params.scope
+          params.scope,
+          {
+            requireReconciliation: true,
+            reconcileMode,
+          }
         );
       } else {
         await addSlot(db, params.dayOfWeek, 0, params.subjectId, {
@@ -329,15 +334,27 @@ export default function ManageScheduleScreen() {
         });
       }
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      setReconcilePrompt(null);
       setEditorVisible(false);
       setConflictModal(null);
       await loadSchedule();
     } catch (err: unknown) {
+      if (err instanceof ReconciliationRequiredError) {
+        setReconcilePrompt({
+          affectedMarks: err.affectedMarks,
+          actionLabel: 'Save Schedule Change',
+          onApply: (mode) => commitSlotSave(params, mode),
+        });
+        return;
+      }
       Alert.alert('Save Failed', err instanceof Error ? err.message : 'Unable to save schedule.');
     }
   };
 
-  const handleSelectConflictOption = async (option: ConflictResolutionOption) => {
+  const handleSelectConflictOption = async (
+    option: ConflictResolutionOption,
+    reconcileMode?: ReconcileMarksMode
+  ) => {
     if (!conflictModal) return;
     const { candidate, conflict } = conflictModal;
 
@@ -369,17 +386,62 @@ export default function ManageScheduleScreen() {
               end_minute: option.updatedExisting.end_minute,
             }
           : undefined,
+        requireReconciliation: true,
+        reconcileMode,
       });
 
       await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      setReconcilePrompt(null);
       setEditorVisible(false);
       setConflictModal(null);
       await loadSchedule();
     } catch (err: unknown) {
+      if (err instanceof ReconciliationRequiredError) {
+        setReconcilePrompt({
+          affectedMarks: err.affectedMarks,
+          actionLabel: 'Apply Conflict Resolution',
+          onApply: (mode) => handleSelectConflictOption(option, mode),
+        });
+        return;
+      }
       Alert.alert(
         'Conflict Resolution Rolled Back',
         err instanceof Error ? err.message : 'Unable to resolve schedule conflict cleanly.'
       );
+    }
+  };
+
+  const executeRetireSlot = async (
+    slot: TimetableSlotWithSubject,
+    wholeSemester: boolean,
+    reconcileMode?: ReconcileMarksMode
+  ) => {
+    try {
+      await retireSlotInScope(
+        db,
+        slot.id,
+        wholeSemester
+          ? { type: 'whole_semester', effectiveFrom: null, effectiveTo: null }
+          : { type: 'from_date', effectiveFrom: selectedDate, effectiveTo: null },
+        {
+          wholeSemesterDelete: wholeSemester,
+          requireReconciliation: true,
+          reconcileMode,
+        }
+      );
+      await Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      setReconcilePrompt(null);
+      await loadSchedule();
+    } catch (err: unknown) {
+      if (err instanceof ReconciliationRequiredError) {
+        setReconcilePrompt({
+          affectedMarks: err.affectedMarks,
+          actionLabel: wholeSemester ? 'Delete Whole Semester' : 'Retire Class',
+          onApply: (mode) => executeRetireSlot(slot, wholeSemester, mode),
+        });
+        return;
+      }
+      Alert.alert('Remove Failed', err instanceof Error ? err.message : 'Unable to remove class.');
     }
   };
 
@@ -391,22 +453,12 @@ export default function ManageScheduleScreen() {
         { text: 'Cancel', style: 'cancel' },
         {
           text: 'From Selected Date',
-          onPress: async () => {
-            await retireSlotInScope(db, slot.id, {
-              type: 'from_date',
-              effectiveFrom: selectedDate,
-              effectiveTo: null,
-            });
-            await loadSchedule();
-          },
+          onPress: () => void executeRetireSlot(slot, false),
         },
         {
           text: 'Whole Semester',
           style: 'destructive',
-          onPress: async () => {
-            await deleteSlotWholeSemester(db, slot.id);
-            await loadSchedule();
-          },
+          onPress: () => void executeRetireSlot(slot, true),
         },
       ]
     );
@@ -572,7 +624,12 @@ export default function ManageScheduleScreen() {
       </ScrollView>
 
       {/* Add / Edit Class Modal */}
-      <Modal visible={editorVisible} transparent animationType="slide" onRequestClose={() => setEditorVisible(false)}>
+      <Modal
+        visible={editorVisible && conflictModal === null && reconcilePrompt === null}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setEditorVisible(false)}
+      >
         <View style={styles.modalBackdrop}>
           <View style={styles.modalSheet}>
             <View style={styles.modalHeader}>
@@ -712,7 +769,7 @@ export default function ManageScheduleScreen() {
       )}
 
       <ConflictResolutionModal
-        visible={conflictModal !== null}
+        visible={conflictModal !== null && reconcilePrompt === null}
         incomingLabel={
           subjects.find((s) => s.id === conflictModal?.candidate.subjectId)?.name || 'Class'
         }
@@ -729,6 +786,73 @@ export default function ManageScheduleScreen() {
         onSelectOption={(opt) => void handleSelectConflictOption(opt)}
         onCancel={() => setConflictModal(null)}
       />
+
+      <Modal
+        visible={reconcilePrompt !== null}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setReconcilePrompt(null)}
+      >
+        <View style={styles.modalBackdrop}>
+          <View style={styles.modalSheet}>
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle}>Recorded Attendance Found</Text>
+              <TouchableOpacity onPress={() => setReconcilePrompt(null)}>
+                <Ionicons name="close" size={22} color={Colors.dark.textSecondary} />
+              </TouchableOpacity>
+            </View>
+            <Text style={styles.reconcileDesc}>
+              {reconcilePrompt?.affectedMarks.length ?? 0} attendance mark(s) exist inside this edit window (
+              {reconcilePrompt?.affectedMarks
+                .slice(0, 3)
+                .map((m) => `${m.date} ${m.status}`)
+                .join(', ')}
+              {(reconcilePrompt?.affectedMarks.length ?? 0) > 3 ? '...' : ''}). Choose how to reconcile before running {reconcilePrompt?.actionLabel}:
+            </Text>
+
+            <View style={styles.reconcileActions}>
+              <TouchableOpacity
+                style={styles.reconcileOption}
+                onPress={() => void reconcilePrompt?.onApply('preserve_occurrences')}
+              >
+                <Text style={styles.reconcileOptionTitle}>Preserve Recorded Dates</Text>
+                <Text style={styles.reconcileOptionSub}>
+                  Keep past marked dates under the original class and apply this change to other dates.
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={styles.reconcileOption}
+                onPress={() => void reconcilePrompt?.onApply('after_last_mark')}
+              >
+                <Text style={styles.reconcileOptionTitle}>Start After Last Mark</Text>
+                <Text style={styles.reconcileOptionSub}>
+                  Apply changes strictly after the latest recorded mark so past counts stay untouched.
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={[styles.reconcileOption, styles.reconcileDangerOption]}
+                onPress={() => void reconcilePrompt?.onApply('discard_marks')}
+              >
+                <Text style={[styles.reconcileOptionTitle, { color: Colors.danger }]}>
+                  Discard Affected Marks
+                </Text>
+                <Text style={styles.reconcileOptionSub}>
+                  Delete the recorded mark(s) inside this edit range and apply the change.
+                </Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={styles.reconcileCancelBtn}
+                onPress={() => setReconcilePrompt(null)}
+              >
+                <Text style={styles.reconcileCancelText}>Cancel Edit</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 }
@@ -867,4 +991,42 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   saveModalBtnText: { fontSize: Typography.size.base, fontWeight: Typography.weight.bold, color: '#FFFFFF' },
+  reconcileDesc: {
+    fontSize: Typography.size.sm,
+    color: Colors.dark.textSecondary,
+    lineHeight: 20,
+    marginBottom: Spacing.md,
+  },
+  reconcileActions: { gap: Spacing.sm },
+  reconcileOption: {
+    backgroundColor: Colors.dark.bgCard,
+    borderWidth: 1,
+    borderColor: Colors.dark.border,
+    borderRadius: BorderRadius.md,
+    padding: Spacing.md,
+    gap: 4,
+  },
+  reconcileDangerOption: {
+    borderColor: Colors.danger,
+  },
+  reconcileOptionTitle: {
+    fontSize: Typography.size.sm,
+    fontWeight: Typography.weight.bold,
+    color: Colors.dark.text,
+  },
+  reconcileOptionSub: {
+    fontSize: Typography.size.xs,
+    color: Colors.dark.textMuted,
+    lineHeight: 16,
+  },
+  reconcileCancelBtn: {
+    marginTop: Spacing.xs,
+    paddingVertical: Spacing.sm,
+    alignItems: 'center',
+  },
+  reconcileCancelText: {
+    fontSize: Typography.size.sm,
+    fontWeight: Typography.weight.semibold,
+    color: Colors.dark.textSecondary,
+  },
 });

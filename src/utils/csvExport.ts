@@ -17,10 +17,12 @@ import type {
   ManualAdjustment,
   PeriodTiming,
   Subject,
+  SubjectAlias,
   TimetableSlotWithSubject,
   UserPreferences,
 } from '@/database/queries';
 import { getDayOfWeek, parseDate } from '@/utils/dateHelpers';
+import { minutesToClockTime, parseClockTimeToMinutes } from '@/utils/timeHelpers';
 
 export interface AttendanceLogCsvRow extends SubjectClassEntry {
   subjectId: number;
@@ -34,6 +36,8 @@ export interface FullAppDataSnapshot {
   subjects: Subject[];
   subjectStats: SubjectResult[];
   periodTimings: PeriodTiming[];
+  periodTimingTemplates?: PeriodTiming[];
+  subjectAliases?: SubjectAlias[];
   slots: TimetableSlotWithSubject[];
   examPeriods: ExamPeriod[];
   exceptions: DailyException[];
@@ -378,6 +382,56 @@ export function buildEntireDataCsv(snapshot: FullAppDataSnapshot): string {
     lines.push(toCsvRow([timing.period_num, timing.start_time, timing.end_time]));
   }
 
+  const timingTemplates = snapshot.periodTimingTemplates ?? snapshot.periodTimings;
+  lines.push(
+    '',
+    toCsvRow(['## PERIOD TIMING TEMPLATES']),
+    toCsvRow([
+      'Template ID',
+      'Day of Week',
+      'Period Number',
+      'Start Time',
+      'End Time',
+      'Start Minute',
+      'End Minute',
+    ])
+  );
+  for (const timing of timingTemplates) {
+    const startMin =
+      timing.start_minute ?? parseClockTimeToMinutes(timing.start_time, false);
+    const endMin =
+      timing.end_minute ?? parseClockTimeToMinutes(timing.end_time, true);
+    lines.push(
+      toCsvRow([
+        timing.id,
+        timing.day_of_week ?? '',
+        timing.period_num,
+        timing.start_time,
+        timing.end_time,
+        startMin ?? '',
+        endMin ?? '',
+      ])
+    );
+  }
+
+  lines.push(
+    '',
+    toCsvRow(['## SUBJECT ALIASES']),
+    toCsvRow(['Alias ID', 'Normalized Alias', 'Subject ID', 'Subject Name', 'Subject Type', 'Created At'])
+  );
+  for (const alias of snapshot.subjectAliases ?? []) {
+    lines.push(
+      toCsvRow([
+        alias.id,
+        alias.alias_normalized,
+        alias.subject_id,
+        subjectNameById.get(alias.subject_id) ?? '',
+        subjectTypesById.get(alias.subject_id) ?? '',
+        alias.created_at,
+      ])
+    );
+  }
+
   lines.push(
     '',
     toCsvRow(['## TIMETABLE SLOTS']),
@@ -466,6 +520,43 @@ export function buildEntireDataCsv(snapshot: FullAppDataSnapshot): string {
         ex.id,
         ex.date,
         ex.period_num,
+        ex.subject_id,
+        subjectNameById.get(ex.subject_id) ?? '',
+        ex.status,
+      ])
+    );
+  }
+
+  lines.push(
+    '',
+    toCsvRow(['## DAILY EXCEPTION DETAILS']),
+    toCsvRow([
+      'Exception ID',
+      'Class ID',
+      'Date',
+      'Period Number',
+      'Start Time',
+      'End Time',
+      'Start Minute',
+      'End Minute',
+      'Units',
+      'Subject ID',
+      'Subject Name',
+      'Status',
+    ])
+  );
+  for (const ex of snapshot.exceptions) {
+    lines.push(
+      toCsvRow([
+        ex.id,
+        ex.class_id ?? '',
+        ex.date,
+        ex.period_num,
+        ex.start_minute != null ? minutesToClockTime(ex.start_minute) : '',
+        ex.end_minute != null ? minutesToClockTime(ex.end_minute) : '',
+        ex.start_minute ?? '',
+        ex.end_minute ?? '',
+        ex.units ?? 1,
         ex.subject_id,
         subjectNameById.get(ex.subject_id) ?? '',
         ex.status,

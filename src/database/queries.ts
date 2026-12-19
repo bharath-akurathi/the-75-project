@@ -6,22 +6,27 @@
 
 import type { SQLiteDatabase } from 'expo-sqlite';
 import type { ValidatedTimetableData } from '@/utils/jsonValidator';
-import { formatDate, getPreviousDateStr } from '@/utils/dateHelpers';
+import { formatDate, getDayOfWeek, getPreviousDateStr } from '@/utils/dateHelpers';
 import {
   dateRangesShareWeekday,
   generateClassId,
+  getNextIsoDate,
   intervalsOverlap,
   minutesToClockTime,
   normalizeSubjectKey,
   parseClockTimeToMinutes,
+  parseLocalIsoDate,
   validateTimeInterval,
 } from '@/utils/timeHelpers';
 import {
+  clampScopeToRevision,
   doesRevisionOverlapRange,
+  intersectRevisionWithScope,
   splitRevisionForEditRange,
   type ScheduleRevision,
   type ScheduleScopeSpec,
 } from '@/services/scheduleEngine';
+import type { ReconcileMarksMode } from '@/services/timetableImport';
 import type { ShiftAllPlan } from '@/services/conflictResolver';
 import { selectEligibleSlotsForDay } from './slotEligibility';
 
@@ -902,19 +907,37 @@ export async function refreshNeedsResolutionForDay(
   db: SQLiteDatabase,
   dayOfWeek: string
 ): Promise<void> {
-  const active = await db.getAllAsync<TimetableSlot>(
-    'SELECT * FROM TimetableSlots WHERE day_of_week = ? AND effective_to IS NULL ORDER BY id ASC;',
-    [dayOfWeek]
-  );
+  const [active, existingTemplates] = await Promise.all([
+    db.getAllAsync<TimetableSlot>(
+      'SELECT * FROM TimetableSlots WHERE day_of_week = ? AND effective_to IS NULL ORDER BY id ASC;',
+      [dayOfWeek]
+    ),
+    getAllPeriodTimingTemplates(db),
+  ]);
+
+  const hasTimingTemplate = (row: TimetableSlot) =>
+    existingTemplates.some(
+      (t) =>
+        t.period_num === row.period_num &&
+        (t.day_of_week === row.day_of_week || t.day_of_week == null)
+    );
 
   const overlappingIds = new Set<number>();
   for (let i = 0; i < active.length; i++) {
-    if (
-      active[i].start_minute != null &&
-      active[i].end_minute != null &&
-      active[i].end_minute! <= active[i].start_minute!
-    ) {
-      overlappingIds.add(active[i].id);
+    const row = active[i];
+    const hasStart = row.start_minute !== null && row.start_minute !== undefined;
+    const hasEnd = row.end_minute !== null && row.end_minute !== undefined;
+
+    if (hasStart !== hasEnd || (hasStart && hasEnd && row.end_minute! <= row.start_minute!)) {
+      overlappingIds.add(row.id);
+    } else if (!hasStart && !hasEnd) {
+      const covered = hasTimingTemplate(row);
+      if (
+        (existingTemplates.length > 0 && row.period_num > 0 && !covered) ||
+        ((row.needs_resolution ?? 0) === 1 && !covered)
+      ) {
+        overlappingIds.add(row.id);
+      }
     }
     for (let j = i + 1; j < active.length; j++) {
       if (doSlotEntriesOverlapInTimeOrPeriod(active[i], active[j])) {
@@ -948,6 +971,7 @@ export async function addSlot(
     endMinute?: number | null;
     attendanceUnits?: number;
     classId?: string;
+    requireConfiguredTimings?: boolean;
     onConflict?: SlotConflictResolution;
   }
 ): Promise<number> {
@@ -964,6 +988,12 @@ export async function addSlot(
       : 1;
   const targetEffectiveFrom = resolveTargetEffectiveFrom(effectiveFrom, onConflict);
 
+  const hasExplicitTimes =
+    options?.startMinute !== null &&
+    options?.startMinute !== undefined &&
+    options?.endMinute !== null &&
+    options?.endMinute !== undefined;
+
   const { startMinute, endMinute } = await resolveSlotMinutesFromTemplates(
     db,
     dayOfWeek,
@@ -972,6 +1002,15 @@ export async function addSlot(
     options?.startMinute,
     options?.endMinute
   );
+
+  if (periodNum > 0 && !hasExplicitTimes && (startMinute === null || endMinute === null)) {
+    const existingTemplates = await getAllPeriodTimingTemplates(db);
+    if (existingTemplates.length > 0 || options?.requireConfiguredTimings) {
+      throw new Error(
+        `Period ${periodNum} is not configured in Period Timings for ${dayOfWeek}. Add Period ${periodNum} timings or enter clock times manually.`
+      );
+    }
+  }
 
   if (startMinute !== null && endMinute !== null) {
     const intervalCheck = validateTimeInterval(startMinute, endMinute);
@@ -1126,6 +1165,164 @@ export async function addSlot(
   return newSlotId;
 }
 
+export class ReconciliationRequiredError extends Error {
+  constructor(
+    public readonly affectedMarks: DailyException[],
+    message?: string
+  ) {
+    super(
+      message ||
+        `${affectedMarks.length} marked attendance record(s) fall inside the modified date range and require reconciliation.`
+    );
+    this.name = 'ReconciliationRequiredError';
+  }
+}
+
+export async function findAffectedExceptionsForSlotChange(
+  db: SQLiteDatabase,
+  slot: Pick<TimetableSlot, 'id' | 'class_id' | 'day_of_week' | 'period_num' | 'subject_id' | 'start_minute' | 'end_minute' | 'effective_from' | 'effective_to'>,
+  effectiveFrom: string | null,
+  effectiveTo: string | null,
+  changeKind: 'retire' | 'modify',
+  nextSpec?: {
+    dayOfWeek?: string;
+    subjectId?: number;
+    startMinute?: number | null;
+    endMinute?: number | null;
+  }
+): Promise<DailyException[]> {
+  if (changeKind === 'modify' && nextSpec) {
+    const dayUnchanged = (nextSpec.dayOfWeek ?? slot.day_of_week) === slot.day_of_week;
+    const subjUnchanged = (nextSpec.subjectId ?? slot.subject_id) === slot.subject_id;
+    // Keeping same class_id, same weekday, and same subject preserves occurrence lookup automatically
+    if (dayUnchanged && subjUnchanged) {
+      return [];
+    }
+  }
+
+  const inter = intersectRevisionWithScope(
+    slot.effective_from,
+    slot.effective_to,
+    effectiveFrom,
+    effectiveTo
+  );
+  if (!inter.hasOverlap) return [];
+
+  const candidates = slot.class_id
+    ? await db.getAllAsync<DailyException>(
+        `SELECT * FROM DailyExceptions
+         WHERE (class_id = ? OR (class_id IS NULL AND period_num = ? AND subject_id = ?))
+         ORDER BY date ASC;`,
+        [slot.class_id, slot.period_num, slot.subject_id]
+      )
+    : await db.getAllAsync<DailyException>(
+        'SELECT * FROM DailyExceptions WHERE class_id IS NULL AND period_num = ? AND subject_id = ? ORDER BY date ASC;',
+        [slot.period_num, slot.subject_id]
+      );
+
+  return candidates.filter((ex) => {
+    if (inter.effectiveFrom && ex.date < inter.effectiveFrom) return false;
+    if (inter.effectiveTo && ex.date > inter.effectiveTo) return false;
+    const parsed = parseLocalIsoDate(ex.date);
+    if (isNaN(parsed.getTime())) return false;
+    return getDayOfWeek(parsed) === slot.day_of_week;
+  });
+}
+
+interface ResolvedReconcilePlan {
+  effectiveFrom: string | null;
+  effectiveTo: string | null;
+  preserveDates: string[];
+  discardIds: number[];
+  exhaustedAfterLastMark: boolean;
+}
+
+function buildReconcilePlan(
+  affectedMarks: DailyException[],
+  effectiveFrom: string | null,
+  effectiveTo: string | null,
+  reconcileMode?: ReconcileMarksMode
+): ResolvedReconcilePlan {
+  let nextFrom = effectiveFrom;
+  const preserveDates: string[] = [];
+  let discardIds: number[] = [];
+  let exhaustedAfterLastMark = false;
+
+  if (affectedMarks.length > 0 && reconcileMode) {
+    if (reconcileMode === 'after_last_mark') {
+      const maxDate = affectedMarks.map((m) => m.date).sort().pop()!;
+      nextFrom = getNextIsoDate(maxDate);
+      if (effectiveTo && nextFrom > effectiveTo) {
+        exhaustedAfterLastMark = true;
+      }
+    } else if (reconcileMode === 'preserve_occurrences') {
+      for (const m of affectedMarks) {
+        if (!preserveDates.includes(m.date)) preserveDates.push(m.date);
+      }
+    } else if (reconcileMode === 'discard_marks') {
+      discardIds = affectedMarks.map((m) => m.id);
+    }
+  }
+
+  return {
+    effectiveFrom: nextFrom,
+    effectiveTo,
+    preserveDates,
+    discardIds,
+    exhaustedAfterLastMark,
+  };
+}
+
+async function insertPreservedSlotOccurrences(
+  db: SQLiteDatabase,
+  slot: TimetableSlot,
+  dates: string[],
+  nowIso: string
+): Promise<void> {
+  for (const pDate of dates) {
+    await db.runAsync(
+      `INSERT INTO TimetableSlots (
+         class_id, day_of_week, period_num, end_period_num, start_minute, end_minute,
+         subject_id, effective_from, effective_to, attendance_units, needs_resolution, created_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?);`,
+      [
+        slot.class_id || generateClassId(),
+        slot.day_of_week,
+        slot.period_num,
+        slot.end_period_num ?? null,
+        slot.start_minute ?? null,
+        slot.end_minute ?? null,
+        slot.subject_id,
+        pDate,
+        pDate,
+        (slot.attendance_units ?? 1) > 0 ? slot.attendance_units! : 1,
+        slot.created_at || nowIso,
+        nowIso,
+      ]
+    );
+  }
+}
+
+function subtractExcludedDatesFromRange(
+  effectiveFrom: string | null,
+  effectiveTo: string | null,
+  excludedDates: string[]
+): Array<{ effective_from: string | null; effective_to: string | null }> {
+  let pieces: Array<{ effective_from: string | null; effective_to: string | null }> = [
+    { effective_from: effectiveFrom, effective_to: effectiveTo },
+  ];
+  for (const d of [...excludedDates].sort()) {
+    const nextPieces: Array<{ effective_from: string | null; effective_to: string | null }> = [];
+    for (const p of pieces) {
+      const split = splitRevisionForEditRange(p, d, d);
+      if (split.before) nextPieces.push(split.before);
+      if (split.after) nextPieces.push(split.after);
+    }
+    pieces = nextPieces;
+  }
+  return pieces;
+}
+
 export async function updateSlotRevision(
   db: SQLiteDatabase,
   slotId: number,
@@ -1136,7 +1333,8 @@ export async function updateSlotRevision(
     endMinute: number;
     attendanceUnits?: number;
   },
-  scope: ScheduleScopeSpec
+  scope: ScheduleScopeSpec,
+  options?: { extendBounds?: boolean; reconcileMode?: ReconcileMarksMode; requireReconciliation?: boolean }
 ): Promise<number> {
   const check = validateTimeInterval(updates.startMinute, updates.endMinute);
   if (!check.valid) throw new Error(check.error);
@@ -1146,6 +1344,11 @@ export async function updateSlotRevision(
     [slotId]
   );
   if (!existing) throw new Error('Schedule revision not found.');
+
+  // Clamp edit range to existing revision bounds unless caller explicitly asks to extend bounds (Bug 6)
+  const clampedScope = clampScopeToRevision(scope, existing, options?.extendBounds);
+  const boundedFrom = clampedScope.effectiveFrom;
+  const boundedTo = clampedScope.effectiveTo;
 
   const targetDay = updates.dayOfWeek ?? existing.day_of_week;
   const targetSubjectId = updates.subjectId ?? existing.subject_id;
@@ -1162,12 +1365,51 @@ export async function updateSlotRevision(
         ? existingUnits
         : 1;
 
+  // Check manual attendance reconciliation when moving weekday or replacing subject (Bug 4)
+  const affectedMarks = await findAffectedExceptionsForSlotChange(
+    db,
+    existing,
+    boundedFrom,
+    boundedTo,
+    'modify',
+    {
+      dayOfWeek: targetDay,
+      subjectId: targetSubjectId,
+      startMinute: updates.startMinute,
+      endMinute: updates.endMinute,
+    }
+  );
+
+  if (affectedMarks.length > 0 && !options?.reconcileMode && options?.requireReconciliation) {
+    throw new ReconciliationRequiredError(affectedMarks);
+  }
+
+  const reconcilePlan = buildReconcilePlan(
+    affectedMarks,
+    boundedFrom,
+    boundedTo,
+    options?.reconcileMode
+  );
+  if (reconcilePlan.exhaustedAfterLastMark) {
+    const maxDate = affectedMarks.map((m) => m.date).sort().pop()!;
+    throw new Error(
+      `Starting after last recorded mark (${maxDate}) exceeds revision end date (${reconcilePlan.effectiveTo}).`
+    );
+  }
+
   let newId = existing.id;
   await db.withTransactionAsync(async () => {
-    if (scope.type === 'whole_semester') {
-      const nowIso = new Date().toISOString();
-      // Never retain old attendance exceptions on a replaced subject's whole-semester rewrite
-      if (isSubjectChange && existing.class_id) {
+    const nowIso = new Date().toISOString();
+    for (const exId of reconcilePlan.discardIds) {
+      await db.runAsync('DELETE FROM DailyExceptions WHERE id = ?;', [exId]);
+    }
+
+    if (
+      scope.type === 'whole_semester' &&
+      options?.reconcileMode !== 'after_last_mark' &&
+      reconcilePlan.preserveDates.length === 0
+    ) {
+      if (isSubjectChange && existing.class_id && (!options?.reconcileMode || options.reconcileMode === 'discard_marks')) {
         await deleteRevisionMarks(db, existing);
       }
       await db.runAsync(
@@ -1187,6 +1429,44 @@ export async function updateSlotRevision(
         ]
       );
       newId = existing.id;
+    } else if (reconcilePlan.preserveDates.length > 0) {
+      // Exclude preserved dates from the replacement revision so the original class keeps exclusive ownership (Bug 2)
+      const excludeDates =
+        targetDay === existing.day_of_week ? reconcilePlan.preserveDates : [];
+      const rangePieces = subtractExcludedDatesFromRange(
+        boundedFrom,
+        boundedTo,
+        excludeDates
+      );
+      await cutoutSlotForEditRange(db, existing, boundedFrom, boundedTo);
+      const repClassId = preserveClassId
+        ? existing.class_id || generateClassId()
+        : generateClassId();
+      for (const piece of rangePieces) {
+        const res = await db.runAsync(
+          `INSERT INTO TimetableSlots (
+             class_id, day_of_week, period_num, end_period_num, start_minute, end_minute,
+             subject_id, effective_from, effective_to, attendance_units, needs_resolution, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?);`,
+          [
+            repClassId,
+            targetDay,
+            existing.period_num,
+            existing.end_period_num ?? null,
+            updates.startMinute,
+            updates.endMinute,
+            targetSubjectId,
+            piece.effective_from,
+            piece.effective_to,
+            units,
+            nowIso,
+            nowIso,
+          ]
+        );
+        newId = res.lastInsertRowId;
+      }
+
+      await insertPreservedSlotOccurrences(db, existing, reconcilePlan.preserveDates, nowIso);
     } else {
       newId = await replaceSlotInScope(db, existing, {
         subjectId: targetSubjectId,
@@ -1196,11 +1476,12 @@ export async function updateSlotRevision(
         startMinute: updates.startMinute,
         endMinute: updates.endMinute,
         attendanceUnits: units,
-        effectiveFrom: scope.effectiveFrom,
-        effectiveTo: scope.effectiveTo,
+        effectiveFrom: reconcilePlan.effectiveFrom,
+        effectiveTo: reconcilePlan.effectiveTo,
         preserveClassId,
       });
     }
+
     await refreshNeedsResolutionForDay(db, existing.day_of_week);
     if (targetDay !== existing.day_of_week) {
       await refreshNeedsResolutionForDay(db, targetDay);
@@ -1241,6 +1522,9 @@ export interface AtomicConflictResolutionInput {
   };
   conflictingSlotId: number;
   updatedExistingTimes?: { start_minute: number; end_minute: number };
+  extendBounds?: boolean;
+  reconcileMode?: ReconcileMarksMode;
+  requireReconciliation?: boolean;
 }
 
 /**
@@ -1255,10 +1539,104 @@ export async function resolveScheduleConflictAtomic(
   const checkCand = validateTimeInterval(candidate.startMinute, candidate.endMinute);
   if (!checkCand.valid) throw new Error(checkCand.error);
 
+  const existingRow = await db.getFirstAsync<TimetableSlot>(
+    'SELECT * FROM TimetableSlots WHERE id = ?;',
+    [conflictingSlotId]
+  );
+  if ((action === 'shorten_existing' || action === 'shift_existing') && !existingRow) {
+    throw new Error('Conflicting schedule revision no longer exists.');
+  }
+
+  let editingRow: TimetableSlot | null = null;
+  let clampedCandScope: ScheduleScopeSpec = candidate.scope;
+  if (candidate.editingSlotId !== null) {
+    editingRow = await db.getFirstAsync<TimetableSlot>(
+      'SELECT * FROM TimetableSlots WHERE id = ?;',
+      [candidate.editingSlotId]
+    );
+    if (!editingRow) throw new Error('Edited schedule revision no longer exists.');
+    clampedCandScope = clampScopeToRevision(candidate.scope, editingRow, input.extendBounds);
+  }
+
+  let editingFrom = clampedCandScope.effectiveFrom;
+  const editingTo = clampedCandScope.effectiveTo;
+
+  let affectedExisting: DailyException[] = [];
+  if (action === 'replace_existing' && existingRow) {
+    const interExisting = intersectRevisionWithScope(
+      existingRow.effective_from,
+      existingRow.effective_to,
+      clampedCandScope.effectiveFrom,
+      clampedCandScope.effectiveTo
+    );
+    if (interExisting.hasOverlap) {
+      affectedExisting = await findAffectedExceptionsForSlotChange(
+        db,
+        existingRow,
+        interExisting.effectiveFrom,
+        interExisting.effectiveTo,
+        'retire'
+      );
+    }
+  }
+
+  const affectedEditing = editingRow
+    ? await findAffectedExceptionsForSlotChange(db, editingRow, editingFrom, editingTo, 'modify', {
+        dayOfWeek: candidate.dayOfWeek,
+        subjectId: candidate.subjectId,
+        startMinute: candidate.startMinute,
+        endMinute: candidate.endMinute,
+      })
+    : [];
+
+  const affectedById = new Map<number, DailyException>();
+  for (const m of [...affectedExisting, ...affectedEditing]) {
+    affectedById.set(m.id, m);
+  }
+  const combinedAffected = Array.from(affectedById.values()).sort((a, b) =>
+    a.date.localeCompare(b.date)
+  );
+
+  if (combinedAffected.length > 0 && !input.reconcileMode && input.requireReconciliation) {
+    throw new ReconciliationRequiredError(combinedAffected);
+  }
+
+  const effectiveScope: ScheduleScopeSpec = { ...clampedCandScope };
+  const preserveExistingDates: string[] = [];
+  const preserveEditingDates: string[] = [];
+  const discardIds: number[] = [];
+
+  if (combinedAffected.length > 0 && input.reconcileMode) {
+    if (input.reconcileMode === 'after_last_mark') {
+      const maxDate = combinedAffected.map((m) => m.date).sort().pop()!;
+      const nextFrom = getNextIsoDate(maxDate);
+      if (effectiveScope.effectiveTo && nextFrom > effectiveScope.effectiveTo) {
+        throw new Error(
+          `Starting after last recorded mark (${maxDate}) exceeds selected end date (${effectiveScope.effectiveTo}).`
+        );
+      }
+      effectiveScope.type = 'custom_range';
+      effectiveScope.effectiveFrom = nextFrom;
+      editingFrom = nextFrom;
+    } else if (input.reconcileMode === 'preserve_occurrences') {
+      for (const m of affectedExisting) {
+        if (!preserveExistingDates.includes(m.date)) preserveExistingDates.push(m.date);
+      }
+      for (const m of affectedEditing) {
+        if (!preserveEditingDates.includes(m.date)) preserveEditingDates.push(m.date);
+      }
+    } else if (input.reconcileMode === 'discard_marks') {
+      for (const m of combinedAffected) discardIds.push(m.id);
+    }
+  }
+
   let savedSlotId = 0;
 
   await db.withTransactionAsync(async () => {
     const nowIso = new Date().toISOString();
+    for (const exId of discardIds) {
+      await db.runAsync('DELETE FROM DailyExceptions WHERE id = ?;', [exId]);
+    }
 
     if (action === 'shorten_existing' || action === 'shift_existing') {
       if (!updatedExistingTimes) {
@@ -1270,13 +1648,7 @@ export async function resolveScheduleConflictAtomic(
       );
       if (!checkEx.valid) throw new Error(checkEx.error);
 
-      const existingRow = await db.getFirstAsync<TimetableSlot>(
-        'SELECT * FROM TimetableSlots WHERE id = ?;',
-        [conflictingSlotId]
-      );
-      if (!existingRow) throw new Error('Conflicting schedule revision no longer exists.');
-
-      if (candidate.scope.type === 'whole_semester') {
+      if (effectiveScope.type === 'whole_semester' && !editingRow) {
         await db.runAsync(
           `UPDATE TimetableSlots
            SET start_minute = ?, end_minute = ?, needs_resolution = 0, updated_at = ?
@@ -1285,55 +1657,72 @@ export async function resolveScheduleConflictAtomic(
             updatedExistingTimes.start_minute,
             updatedExistingTimes.end_minute,
             nowIso,
-            existingRow.id,
+            existingRow!.id,
           ]
         );
       } else {
-        await replaceSlotInScope(db, existingRow, {
-          subjectId: existingRow.subject_id,
-          dayOfWeek: existingRow.day_of_week,
-          periodNum: existingRow.period_num,
-          endPeriodNum: existingRow.end_period_num,
-          startMinute: updatedExistingTimes.start_minute,
-          endMinute: updatedExistingTimes.end_minute,
-          attendanceUnits: (existingRow.attendance_units ?? 1) > 0 ? existingRow.attendance_units! : 1,
-          effectiveFrom: candidate.scope.effectiveFrom,
-          effectiveTo: candidate.scope.effectiveTo,
-          preserveClassId: true,
-        });
+        const interEx = intersectRevisionWithScope(
+          existingRow!.effective_from,
+          existingRow!.effective_to,
+          effectiveScope.effectiveFrom,
+          effectiveScope.effectiveTo
+        );
+        if (interEx.hasOverlap) {
+          await replaceSlotInScope(db, existingRow!, {
+            subjectId: existingRow!.subject_id,
+            dayOfWeek: existingRow!.day_of_week,
+            periodNum: existingRow!.period_num,
+            endPeriodNum: existingRow!.end_period_num,
+            startMinute: updatedExistingTimes.start_minute,
+            endMinute: updatedExistingTimes.end_minute,
+            attendanceUnits: (existingRow!.attendance_units ?? 1) > 0 ? existingRow!.attendance_units! : 1,
+            effectiveFrom: interEx.effectiveFrom,
+            effectiveTo: interEx.effectiveTo,
+            preserveClassId: true,
+          });
+        }
       }
-    } else if (action === 'replace_existing') {
-      const existingRow = await db.getFirstAsync<TimetableSlot>(
-        'SELECT * FROM TimetableSlots WHERE id = ?;',
-        [conflictingSlotId]
-      );
-      if (existingRow) {
-        if (candidate.scope.type === 'whole_semester') {
-          if (existingRow.class_id) {
-            await deleteRevisionMarks(db, existingRow);
-          }
-          await db.runAsync('DELETE FROM TimetableSlots WHERE id = ?;', [existingRow.id]);
-        } else {
+    } else if (action === 'replace_existing' && existingRow) {
+      if (effectiveScope.type === 'whole_semester' && !editingRow && preserveExistingDates.length === 0) {
+        if (existingRow.class_id && (!input.reconcileMode || input.reconcileMode === 'discard_marks')) {
+          await deleteRevisionMarks(db, existingRow);
+        }
+        await db.runAsync('DELETE FROM TimetableSlots WHERE id = ?;', [existingRow.id]);
+      } else {
+        const interExReplace = intersectRevisionWithScope(
+          existingRow.effective_from,
+          existingRow.effective_to,
+          effectiveScope.effectiveFrom,
+          effectiveScope.effectiveTo
+        );
+        if (interExReplace.hasOverlap) {
           await cutoutSlotForEditRange(
             db,
             existingRow,
-            candidate.scope.effectiveFrom,
-            candidate.scope.effectiveTo
+            interExReplace.effectiveFrom,
+            interExReplace.effectiveTo
           );
+          await insertPreservedSlotOccurrences(db, existingRow, preserveExistingDates, nowIso);
         }
       }
     }
 
     // Apply incoming slot inside the same transaction
-    if (candidate.editingSlotId !== null) {
-      const editingRow = await db.getFirstAsync<TimetableSlot>(
-        'SELECT * FROM TimetableSlots WHERE id = ?;',
-        [candidate.editingSlotId]
-      );
-      if (!editingRow) throw new Error('Edited schedule revision no longer exists.');
+    const excludeFromIncoming = Array.from(
+      new Set([
+        ...preserveExistingDates,
+        ...(candidate.dayOfWeek === editingRow?.day_of_week ? preserveEditingDates : []),
+      ])
+    );
+    const isWholeIncoming =
+      effectiveScope.type === 'whole_semester' &&
+      preserveEditingDates.length === 0 &&
+      excludeFromIncoming.length === 0;
+
+    if (editingRow) {
       const isSubjectChange = candidate.subjectId !== editingRow.subject_id;
-      if (candidate.scope.type === 'whole_semester') {
-        if (isSubjectChange && editingRow.class_id) {
+      if (isWholeIncoming) {
+        if (isSubjectChange && editingRow.class_id && (!input.reconcileMode || input.reconcileMode === 'discard_marks')) {
           await deleteRevisionMarks(db, editingRow);
         }
         const nextClassId = isSubjectChange
@@ -1357,39 +1746,64 @@ export async function resolveScheduleConflictAtomic(
         );
         savedSlotId = editingRow.id;
       } else {
-        savedSlotId = await replaceSlotInScope(db, editingRow, {
-          subjectId: candidate.subjectId,
-          dayOfWeek: candidate.dayOfWeek,
-          periodNum: editingRow.period_num,
-          endPeriodNum: editingRow.end_period_num,
-          startMinute: candidate.startMinute,
-          endMinute: candidate.endMinute,
-          attendanceUnits: candidate.units,
-          effectiveFrom: candidate.scope.effectiveFrom,
-          effectiveTo: candidate.scope.effectiveTo,
-          preserveClassId: !isSubjectChange,
-        });
+        const rangePieces = subtractExcludedDatesFromRange(editingFrom, editingTo, excludeFromIncoming);
+        await cutoutSlotForEditRange(db, editingRow, editingFrom, editingTo);
+        const targetClassId = isSubjectChange
+          ? generateClassId()
+          : editingRow.class_id || generateClassId();
+        for (const piece of rangePieces) {
+          const res = await db.runAsync(
+            `INSERT INTO TimetableSlots (
+               class_id, day_of_week, period_num, end_period_num, start_minute, end_minute,
+               subject_id, effective_from, effective_to, attendance_units, needs_resolution, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?);`,
+            [
+              targetClassId,
+              candidate.dayOfWeek,
+              editingRow.period_num,
+              editingRow.end_period_num ?? null,
+              candidate.startMinute,
+              candidate.endMinute,
+              candidate.subjectId,
+              piece.effective_from,
+              piece.effective_to,
+              candidate.units,
+              nowIso,
+              nowIso,
+            ]
+          );
+          savedSlotId = res.lastInsertRowId;
+        }
+        await insertPreservedSlotOccurrences(db, editingRow, preserveEditingDates, nowIso);
       }
     } else {
-      const res = await db.runAsync(
-        `INSERT INTO TimetableSlots (
-           class_id, day_of_week, period_num, end_period_num, start_minute, end_minute,
-           subject_id, effective_from, effective_to, attendance_units, needs_resolution, created_at, updated_at
-         ) VALUES (?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, 0, ?, ?);`,
-        [
-          generateClassId(),
-          candidate.dayOfWeek,
-          candidate.startMinute,
-          candidate.endMinute,
-          candidate.subjectId,
-          candidate.scope.effectiveFrom,
-          candidate.scope.effectiveTo,
-          candidate.units,
-          nowIso,
-          nowIso,
-        ]
+      const rangePieces = subtractExcludedDatesFromRange(
+        effectiveScope.effectiveFrom,
+        effectiveScope.effectiveTo,
+        excludeFromIncoming
       );
-      savedSlotId = res.lastInsertRowId;
+      const candClassId = generateClassId();
+      for (const piece of rangePieces) {
+        const res = await db.runAsync(
+          `INSERT INTO TimetableSlots (
+             class_id, day_of_week, period_num, end_period_num, start_minute, end_minute,
+             subject_id, effective_from, effective_to, attendance_units, needs_resolution, created_at, updated_at
+           ) VALUES (?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, 0, ?, ?);`,
+          [
+            candClassId,
+            candidate.dayOfWeek,
+            candidate.startMinute,
+            candidate.endMinute,
+            candidate.subjectId,
+            piece.effective_from,
+            piece.effective_to,
+            candidate.units,
+            nowIso,
+            nowIso,
+          ]
+        );
+        savedSlotId = res.lastInsertRowId;
+      }
     }
 
     // Final invariant check inside transaction before commit: verify no remaining overlap on target day
@@ -1407,6 +1821,9 @@ export async function resolveScheduleConflictAtomic(
       }
     }
 
+    if (editingRow && editingRow.day_of_week !== candidate.dayOfWeek) {
+      await refreshNeedsResolutionForDay(db, editingRow.day_of_week);
+    }
     await refreshNeedsResolutionForDay(db, candidate.dayOfWeek);
   });
 
@@ -1427,8 +1844,20 @@ export async function applyShiftAllPeriods(
   await db.withTransactionAsync(async () => {
     const touchedDays = new Set<string>();
     for (const u of plan.updates) {
+      const inter = intersectRevisionWithScope(
+        u.revision.effective_from,
+        u.revision.effective_to,
+        scope.effectiveFrom,
+        scope.effectiveTo
+      );
+      if (!inter.hasOverlap) continue;
+
       touchedDays.add(u.revision.day_of_week);
-      if (scope.type === 'whole_semester') {
+      const boundsUnchanged =
+        inter.effectiveFrom === (u.revision.effective_from ?? null) &&
+        inter.effectiveTo === (u.revision.effective_to ?? null);
+
+      if (scope.type === 'whole_semester' || boundsUnchanged) {
         await db.runAsync(
           `UPDATE TimetableSlots
            SET start_minute = ?, end_minute = ?, updated_at = ?
@@ -1444,8 +1873,8 @@ export async function applyShiftAllPeriods(
           startMinute: u.newStartMinute,
           endMinute: u.newEndMinute,
           attendanceUnits: u.revision.attendance_units > 0 ? u.revision.attendance_units : 1,
-          effectiveFrom: scope.effectiveFrom,
-          effectiveTo: scope.effectiveTo,
+          effectiveFrom: inter.effectiveFrom,
+          effectiveTo: inter.effectiveTo,
           preserveClassId: true,
         });
       }
@@ -1478,10 +1907,11 @@ export async function deleteSlotWholeSemester(db: SQLiteDatabase, id: number): P
   if (!target) return;
 
   await db.withTransactionAsync(async () => {
-    if ((target.needs_resolution ?? 0) === 1) {
+    if ((target.needs_resolution ?? 0) === 1 || !target.class_id) {
       await db.runAsync('DELETE FROM TimetableSlots WHERE id = ?;', [target.id]);
     } else {
-      await deleteOverlappingSlotsForWholeSemester(db, target.day_of_week, target);
+      // Delete ONLY this logical class and its revisions, preserving other subjects on the same day (Bug 1)
+      await db.runAsync('DELETE FROM TimetableSlots WHERE class_id = ?;', [target.class_id]);
     }
     await refreshNeedsResolutionForDay(db, target.day_of_week);
   });
@@ -1505,7 +1935,8 @@ export async function deleteSlotProspective(
 export async function retireSlotInScope(
   db: SQLiteDatabase,
   slotId: number,
-  scope: ScheduleScopeSpec
+  scope: ScheduleScopeSpec,
+  options?: { wholeSemesterDelete?: boolean; reconcileMode?: ReconcileMarksMode; requireReconciliation?: boolean }
 ): Promise<void> {
   const target = await db.getFirstAsync<TimetableSlot>(
     'SELECT * FROM TimetableSlots WHERE id = ?;',
@@ -1513,13 +1944,101 @@ export async function retireSlotInScope(
   );
   if (!target) return;
 
+  const isWhole = options?.wholeSemesterDelete || scope.type === 'whole_semester';
+  const sharedClassScope = Boolean(target.class_id && (target.needs_resolution ?? 0) === 0);
+
+  // When removing a whole logical class, inspect marks across ALL revisions of that class_id (Bug 1)
+  const revisionsToCheck: TimetableSlot[] =
+    isWhole && sharedClassScope
+      ? await db.getAllAsync<TimetableSlot>(
+          `SELECT * FROM TimetableSlots WHERE class_id = ?
+           ORDER BY COALESCE(effective_from, '0000-01-01') ASC, id ASC;`,
+          [target.class_id!]
+        )
+      : [target];
+  if (!revisionsToCheck.some((r) => r.id === target.id)) {
+    revisionsToCheck.push(target);
+  }
+
+  const affectedById = new Map<number, DailyException>();
+  const affectedByRevId = new Map<number, DailyException[]>();
+  for (const rev of revisionsToCheck) {
+    const revFrom = isWhole ? (rev.effective_from ?? null) : scope.effectiveFrom;
+    const revTo = isWhole ? (rev.effective_to ?? null) : scope.effectiveTo;
+    const revMarks = await findAffectedExceptionsForSlotChange(
+      db,
+      rev,
+      revFrom,
+      revTo,
+      'retire'
+    );
+    if (revMarks.length > 0) {
+      affectedByRevId.set(rev.id, revMarks);
+      for (const m of revMarks) {
+        affectedById.set(m.id, m);
+      }
+    }
+  }
+
+  const affectedMarks = Array.from(affectedById.values()).sort((a, b) =>
+    a.date.localeCompare(b.date)
+  );
+  if (affectedMarks.length > 0 && !options?.reconcileMode && options?.requireReconciliation) {
+    throw new ReconciliationRequiredError(affectedMarks);
+  }
+
+  const reconcilePlan = buildReconcilePlan(
+    affectedMarks,
+    isWhole ? null : scope.effectiveFrom,
+    isWhole ? null : scope.effectiveTo,
+    options?.reconcileMode
+  );
+  if (!isWhole && reconcilePlan.exhaustedAfterLastMark) {
+    return; // Nothing after last mark to retire
+  }
+
   await db.withTransactionAsync(async () => {
-    if (scope.type === 'whole_semester') {
-      await db.runAsync('DELETE FROM TimetableSlots WHERE id = ?;', [target.id]);
+    const nowIso = new Date().toISOString();
+    const touchedDays = new Set<string>(revisionsToCheck.map((r) => r.day_of_week));
+
+    for (const exId of reconcilePlan.discardIds) {
+      await db.runAsync('DELETE FROM DailyExceptions WHERE id = ?;', [exId]);
+    }
+
+    if (
+      isWhole &&
+      options?.reconcileMode !== 'after_last_mark' &&
+      reconcilePlan.preserveDates.length === 0
+    ) {
+      if (!sharedClassScope) {
+        await db.runAsync('DELETE FROM TimetableSlots WHERE id = ?;', [target.id]);
+      } else {
+        await db.runAsync('DELETE FROM TimetableSlots WHERE class_id = ?;', [target.class_id!]);
+      }
+    } else if (options?.reconcileMode === 'after_last_mark' && affectedMarks.length > 0) {
+      const cutFrom = getNextIsoDate(affectedMarks.map((m) => m.date).sort().pop()!);
+      for (const rev of revisionsToCheck) {
+        const revTo = isWhole ? (rev.effective_to ?? null) : scope.effectiveTo;
+        if (revTo && cutFrom > revTo) continue;
+        await cutoutSlotForEditRange(db, rev, cutFrom, revTo);
+      }
+    } else if (options?.reconcileMode === 'preserve_occurrences' && affectedMarks.length > 0) {
+      for (const rev of revisionsToCheck) {
+        const revFrom = isWhole ? (rev.effective_from ?? null) : scope.effectiveFrom;
+        const revTo = isWhole ? (rev.effective_to ?? null) : scope.effectiveTo;
+        await cutoutSlotForEditRange(db, rev, revFrom, revTo);
+
+        const revMarks = affectedByRevId.get(rev.id) ?? [];
+        const revDates = Array.from(new Set(revMarks.map((m) => m.date))).sort();
+        await insertPreservedSlotOccurrences(db, rev, revDates, nowIso);
+      }
     } else {
       await cutoutSlotForEditRange(db, target, scope.effectiveFrom, scope.effectiveTo);
     }
-    await refreshNeedsResolutionForDay(db, target.day_of_week);
+
+    for (const day of touchedDays) {
+      await refreshNeedsResolutionForDay(db, day);
+    }
   });
 }
 
