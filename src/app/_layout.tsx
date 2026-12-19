@@ -1,154 +1,89 @@
-import 'react-native-url-polyfill/auto';
-import { Stack, useNavigationContainerRef, useRouter, useSegments } from 'expo-router';
-import { StatusBar } from 'expo-status-bar';
-import { useEffect, useState } from 'react';
-import { View, StyleSheet } from 'react-native';
+import React, { useCallback, useState } from 'react';
+import { ActivityIndicator, View, Text, TouchableOpacity, StyleSheet, StatusBar } from 'react-native';
+import { Stack, type ErrorBoundaryProps } from 'expo-router';
+import { isRunningInExpoGo } from 'expo';
+import * as SplashScreen from 'expo-splash-screen';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
-import { SQLiteProvider, useSQLiteContext } from 'expo-sqlite';
-import { AuthProvider, useAuth } from '@/lib/auth/AuthContext';
-import { initializeNotifications, setNavigationRef } from '@/lib/notifications/scheduler';
-import { flushOutbox } from '@/lib/database/syncWorker';
-import { migrateDatabase } from '@/lib/database/migrations';
+import { SQLiteProvider, type SQLiteDatabase } from 'expo-sqlite';
+import { migrateDatabase } from '@/database/migrations';
+import { getPreferences } from '@/database/queries';
+import { OnboardingContext, useOnboarding } from '@/hooks/useOnboarding';
 import { Colors } from '@/theme/colors';
-import { ThemeProvider, useTheme } from '@/lib/theme/ThemeContext';
-import { checkOnboardingComplete } from '@/lib/database/queries';
-import { subscribeAppReset } from '@/lib/database/resetSignal';
 
-function NavigationGuard({ children }: { children: React.ReactNode }) {
-  const { mode: authMode, user, localUserId } = useAuth();
-  const db = useSQLiteContext();
-  const router = useRouter();
-  const segments = useSegments();
-  const [isReady, setIsReady] = useState(false);
-  const [onboardingComplete, setOnboardingComplete] = useState(false);
-  const [resetTick, setResetTick] = useState(0);
+if (!isRunningInExpoGo()) SplashScreen.setOptions({ duration: 0, fade: false });
 
-  useEffect(() => {
-    return subscribeAppReset(() => {
-      setOnboardingComplete(false);
-      setResetTick((t) => t + 1);
-    });
-  }, []);
-
-  useEffect(() => {
-    let cancelled = false;
-
-    async function checkState() {
-      if (authMode === 'loading') return;
-
-      if (authMode === 'unauthenticated') {
-        if (!cancelled) {
-          setOnboardingComplete(false);
-          setIsReady(true);
-        }
-        return;
-      }
-
-      try {
-        const isComplete = await checkOnboardingComplete(db, localUserId, user?.id);
-        if (!cancelled) {
-          setOnboardingComplete(isComplete);
-          setIsReady(true);
-        }
-      } catch (err) {
-        console.error('Error checking onboarding:', err);
-        if (!cancelled) {
-          setOnboardingComplete(false);
-          setIsReady(true);
-        }
-      }
-    }
-
-    checkState();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [authMode, db, segments, user, localUserId, resetTick]);
-
-  useEffect(() => {
-    if (!isReady || authMode === 'loading') return;
-
-    const inAuthGroup = segments[0] === '(auth)';
-    const inOnboardingGroup = segments[0] === '(onboarding)';
-
-    if (authMode === 'unauthenticated') {
-      if (!inAuthGroup) {
-        router.replace('/(auth)/welcome');
-      }
-    } else if (!onboardingComplete && !inOnboardingGroup) {
-      router.replace('/(onboarding)/welcome');
-    } else if (onboardingComplete) {
-      if (inOnboardingGroup || (inAuthGroup && authMode === 'authenticated')) {
-        router.replace('/(tabs)');
-      }
-    }
-  }, [isReady, authMode, onboardingComplete, segments, router]);
-
-  if (!isReady || authMode === 'loading') {
-    return <View style={styles.loading} />;
-  }
-
-  return <>{children}</>;
-}
-
-function AppContent() {
-  const { isDark } = useTheme();
-  const navRef = useNavigationContainerRef();
-
-  useEffect(() => {
-    setNavigationRef(navRef as any);
-  }, [navRef]);
-
-  useEffect(() => {
-    initializeNotifications().catch(console.error);
-
-    const syncInterval = setInterval(() => {
-      flushOutbox().catch(console.error);
-    }, 30000);
-
-    flushOutbox().catch(console.error);
-
-    return () => clearInterval(syncInterval);
-  }, []);
-
+export function ErrorBoundary({ retry }: ErrorBoundaryProps) {
   return (
-    <>
-      <StatusBar style={isDark ? 'light' : 'dark'} />
-      <Stack
-        screenOptions={{
-          headerShown: false,
-          contentStyle: { backgroundColor: Colors.dark.bg },
-          animation: 'fade',
-          gestureEnabled: false,
-        }}
-      >
-        <Stack.Screen name="index" />
-        <Stack.Screen name="(auth)" options={{ animation: 'fade', gestureEnabled: false }} />
-        <Stack.Screen name="(onboarding)" options={{ animation: 'fade', gestureEnabled: false }} />
-        <Stack.Screen name="(tabs)" options={{ animation: 'fade', gestureEnabled: false }} />
-      </Stack>
-    </>
+    <View style={[styles.root, styles.error]}>
+      <Text style={styles.message}>Couldn’t open The 75 Project.</Text>
+      <TouchableOpacity accessibilityRole="button" style={styles.retry} onPress={retry}>
+        <Text style={styles.label}>Try again</Text>
+      </TouchableOpacity>
+    </View>
   );
 }
 
 export default function RootLayout() {
+  const [complete, setComplete] = useState<boolean | null>(null);
+  // SQLiteProvider mounts its children only after this callback finishes.
+  const initialize = useCallback(async (db: SQLiteDatabase) => {
+    await migrateDatabase(db);
+    const prefs = await getPreferences(db);
+    setComplete(prefs.onboarding_complete === 1);
+  }, []);
+
   return (
     <GestureHandlerRootView style={styles.root}>
-      <SQLiteProvider databaseName="the75.db" onInit={migrateDatabase}>
-        <ThemeProvider>
-          <AuthProvider>
-            <NavigationGuard>
-              <AppContent />
-            </NavigationGuard>
-          </AuthProvider>
-        </ThemeProvider>
-      </SQLiteProvider>
+      <StatusBar barStyle="light-content" backgroundColor={Colors.dark.bg} />
+      {complete === null && (
+        <ActivityIndicator
+          style={StyleSheet.absoluteFill}
+          accessibilityLabel="Opening The 75 Project"
+          color={Colors.brand}
+          size="large"
+        />
+      )}
+      <OnboardingContext.Provider value={{ complete, setComplete }}>
+        <SQLiteProvider databaseName="the75.db" onInit={initialize}>
+          <RootNavigator />
+        </SQLiteProvider>
+      </OnboardingContext.Provider>
     </GestureHandlerRootView>
+  );
+}
+
+// SQLiteProvider memoizes its initial children. Read live state through context
+// so the route guards update after initialization, setup and reset.
+function RootNavigator() {
+  const { complete } = useOnboarding();
+  if (complete === null) return null;
+
+  return (
+    <Stack
+      screenOptions={{
+        headerShown: false,
+        contentStyle: { backgroundColor: Colors.dark.bg },
+        gestureEnabled: false,
+      }}
+    >
+      <Stack.Protected guard={complete === false}>
+        <Stack.Screen name="(onboarding)" options={{ animation: 'none' }} />
+      </Stack.Protected>
+      <Stack.Protected guard={complete === true}>
+        <Stack.Screen name="(tabs)" options={{ animation: 'none' }} />
+        <Stack.Screen name="manage-exams" />
+        <Stack.Screen name="manage-subjects" />
+        <Stack.Screen name="manage-timings" />
+        <Stack.Screen name="manage-schedule" />
+      </Stack.Protected>
+    </Stack>
   );
 }
 
 const styles = StyleSheet.create({
   root: { flex: 1, backgroundColor: Colors.dark.bg },
-  loading: { flex: 1, backgroundColor: Colors.dark.bg },
+  error: { alignItems: 'center', justifyContent: 'center', gap: 20, padding: 24 },
+  message: { fontSize: 20, fontWeight: '600', color: Colors.dark.text, textAlign: 'center' },
+  retry: { borderRadius: 24, paddingHorizontal: 28, paddingVertical: 14, backgroundColor: Colors.brand },
+  label: { color: Colors.dark.bg, fontWeight: '700', fontSize: 16 },
 });

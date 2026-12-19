@@ -2,35 +2,26 @@
   "expo": {
     "name": "The 75 Project",
     "slug": "the-75-project",
-    "version": "3.0.0",
+    "version": "2.0.0",
     "orientation": "portrait",
     "icon": "./assets/images/icon.png",
     "scheme": "the75project",
-    "userInterfaceStyle": "automatic",
+    "userInterfaceStyle": "dark",
     "ios": {
-      "supportsTablet": false,
-      "bundleIdentifier": "com.the75project.app",
-      "infoPlist": {
-        "NSCameraUsageDescription": "Used to photograph your timetable for automatic extraction",
-        "NSPhotoLibraryUsageDescription": "Used to select timetable photos and evidence attachments"
-      }
+      "icon": "./assets/images/icon.png",
+      "bundleIdentifier": "com.the75project.app"
     },
     "android": {
       "package": "com.the75project.app",
       "adaptiveIcon": {
-        "backgroundColor": "#1C1917",
+        "backgroundColor": "#111112",
         "foregroundImage": "./assets/images/android-icon-foreground.png",
-        "backgroundImage": "./assets/images/android-icon-background.png",
         "monochromeImage": "./assets/images/android-icon-monochrome.png"
       },
-      "permissions": [
-        "CAMERA",
-        "READ_EXTERNAL_STORAGE"
-      ],
       "predictiveBackGestureEnabled": false
     },
     "web": {
-      "output": "single",
+      "output": "static",
       "favicon": "./assets/images/favicon.png"
     },
     "plugins": [
@@ -38,31 +29,26 @@
       [
         "expo-splash-screen",
         {
-          "backgroundColor": "#1C1917",
+          "backgroundColor": "#111112",
           "image": "./assets/images/splash-icon.png",
-          "imageWidth": 76
+          "imageWidth": 140
         }
       ],
       "expo-sqlite",
-      "expo-secure-store",
       "@react-native-community/datetimepicker",
-      "expo-sharing",
-      [
-        "expo-notifications",
-        {
-          "icon": "./assets/images/android-icon-monochrome.png",
-          "color": "#E11D48"
-        }
-      ]
+      "expo-sharing"
     ],
     "experiments": {
       "typedRoutes": true,
       "reactCompiler": true
     },
     "extra": {
+      "router": {},
       "eas": {
         "projectId": "01c1b97d-1370-435d-979a-3a3d91654cd6"
       }
-    }
+    },
+    "owner": "bharathakurathi",
+    "backgroundColor": "#111112"
   }
 }

@@ -1,10 +1,4 @@
-/**
- * The 75 Project — Manage Subjects Screen (v3)
- * Subject CRUD, dated manual held/attended edits, expandable per-subject Class Log,
- * and CSV exports (all subjects or individual subject history).
- */
-
-import React, { useState, useCallback } from 'react';
+import React, { useState, useCallback, useEffect } from 'react';
 import {
   View,
   Text,
@@ -34,14 +28,14 @@ import {
   type AddManualAdjustmentInput,
   type ManualAdjustment,
   type Subject,
-} from '@/lib/database/queries';
+} from '@/database/queries';
 import {
   MANUAL_ADJUSTMENT_META,
   loadAttendanceReport,
   type ClassAttendanceStatus,
   type SubjectClassEntry,
   type SubjectResult,
-} from '@/lib/database/calculations';
+} from '@/database/calculations';
 import { SubjectEditModal, type ManualAdjustmentPreset } from '@/components/SubjectEditModal';
 import { formatDateDisplay, formatTime, parseDate } from '@/utils/dateHelpers';
 import { runCsvExportWithFeedback } from '@/utils/exportService';
@@ -89,9 +83,12 @@ interface SubjectHistorySectionProps {
   onFilterChange: (filter: HistoryFilter) => void;
   onToggleShowAll: () => void;
   onExportSubject: () => void;
-  onDeleteAdjustment: (adjustmentId: string) => void;
+  onDeleteAdjustment: (adjustmentId: number) => void;
 }
 
+/**
+ * Renders the inline day-by-day class attendance log (including dated manual edits) inside a subject card.
+ */
 function SubjectHistorySection({
   entries,
   hasSemesterStart,
@@ -198,30 +195,23 @@ function SubjectHistorySection({
                     : `P${entry.periodNum}`;
                 const periodLabel = isManual
                   ? `${entry.actionLabel ?? 'Manual Adjustment'}${entry.note ? ` · ${entry.note}` : ''}`
-                  : entry.source === 'extra'
-                    ? `${periodPrefix} · Extra Class`
-                    : entry.startTime && entry.endTime
-                      ? `${periodPrefix} · ${formatTime(entry.startTime)} - ${formatTime(entry.endTime)}`
-                      : entry.endPeriodNum && entry.endPeriodNum > entry.periodNum
-                        ? `Periods ${entry.periodNum}-${entry.endPeriodNum}`
-                        : `Period ${entry.periodNum}`;
+                  : entry.startTime && entry.endTime
+                    ? `${periodPrefix} · ${formatTime(entry.startTime)} - ${formatTime(entry.endTime)}`
+                    : entry.endPeriodNum && entry.endPeriodNum > entry.periodNum
+                      ? `Periods ${entry.periodNum}-${entry.endPeriodNum}`
+                      : `Period ${entry.periodNum}`;
                 const badgeLabel =
                   isManual && entry.actionType
                     ? MANUAL_ADJUSTMENT_META[entry.actionType].shortLabel
                     : meta.label;
 
                 return (
-                  <View
-                    key={`${entry.date}-${entry.periodNum}-${entry.adjustmentId ?? idx}`}
-                    style={styles.historyRow}
-                  >
+                  <View key={`${entry.date}-${entry.periodNum}-${entry.adjustmentId ?? idx}`} style={styles.historyRow}>
                     <View style={styles.historyRowInfo}>
-                      <Text style={styles.historyDate}>
-                        {entry.dayOfWeek.slice(0, 3)}, {dateLabel}
-                      </Text>
+                      <Text style={styles.historyDate}>{dateLabel}</Text>
                       <Text style={styles.historyPeriod}>{periodLabel}</Text>
                     </View>
-                    <View style={styles.historyRowActions}>
+                    <View style={styles.historyBadgeGroup}>
                       <View
                         style={[
                           styles.statusBadge,
@@ -267,33 +257,31 @@ export default function ManageSubjectsScreen() {
   const db = useSQLiteContext();
   const [subjects, setSubjects] = useState<Subject[]>([]);
   const [subjectStats, setSubjectStats] = useState<SubjectResult[]>([]);
-  const [subjectHistory, setSubjectHistory] = useState<Record<string, SubjectClassEntry[]>>({});
+  const [subjectHistory, setSubjectHistory] = useState<Record<number, SubjectClassEntry[]>>({});
   const [manualAdjustments, setManualAdjustments] = useState<ManualAdjustment[]>([]);
-  const [semesterWindow, setSemesterWindow] = useState<{
-    start: string;
-    end: string;
-    rawEnd: string;
-  }>({
+  const [semesterWindow, setSemesterWindow] = useState<{ start: string; end: string; rawEnd: string }>({
     start: '',
     end: '',
     rawEnd: '',
   });
   const [hasSemesterStart, setHasSemesterStart] = useState(false);
-  const [expandedSubjectId, setExpandedSubjectId] = useState<string | null>(null);
-  const [appliedSubjectId, setAppliedSubjectId] = useState<string | undefined>(undefined);
+  const [expandedSubjectId, setExpandedSubjectId] = useState<number | null>(null);
   const [historyFilter, setHistoryFilter] = useState<HistoryFilter>('all');
   const [showAllHistory, setShowAllHistory] = useState(false);
 
-  if (subjectId && subjectId !== appliedSubjectId) {
-    setAppliedSubjectId(subjectId);
-    setExpandedSubjectId(subjectId);
-    setHistoryFilter('all');
-    setShowAllHistory(false);
-  }
+  useEffect(() => {
+    if (!subjectId) return;
+    const parsedId = Number(subjectId);
+    if (Number.isFinite(parsedId) && parsedId > 0) {
+      setExpandedSubjectId(parsedId);
+      setHistoryFilter('all');
+      setShowAllHistory(false);
+    }
+  }, [subjectId]);
 
   const [newSubjectName, setNewSubjectName] = useState('');
   const [editModalState, setEditModalState] = useState<{
-    subjectId: string;
+    subjectId: number;
     initialAction: ManualAdjustmentPreset | null;
   } | null>(null);
   const [isExporting, setIsExporting] = useState(false);
@@ -324,16 +312,14 @@ export default function ManageSubjectsScreen() {
   );
 
   const handleAddSubject = async () => {
-    const trimmed = newSubjectName.trim();
-    if (!trimmed) return;
-    const isLab = trimmed.toLowerCase().includes('lab');
-    await addSubject(db, trimmed, isLab ? 'lab' : 'theory');
+    if (!newSubjectName.trim()) return;
+    await addSubject(db, newSubjectName.trim());
     setNewSubjectName('');
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     await loadSubjects();
   };
 
-  const handleRenameSubject = async (id: string, newName: string) => {
+  const handleRenameSubject = async (id: number, newName: string) => {
     await renameSubject(db, id, newName);
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     await loadSubjects();
@@ -345,7 +331,7 @@ export default function ManageSubjectsScreen() {
     await loadSubjects();
   };
 
-  const handleDeleteAdjustment = (adjustmentId: string) => {
+  const handleDeleteAdjustment = (adjustmentId: number) => {
     const adj = manualAdjustments.find((a) => a.id === adjustmentId);
     if (!adj) return;
 
@@ -387,12 +373,12 @@ export default function ManageSubjectsScreen() {
     );
   };
 
-  const openEditModal = (id: string, initialAction: ManualAdjustmentPreset | null) => {
+  const openEditModal = (id: number, initialAction: ManualAdjustmentPreset | null) => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     setEditModalState({ subjectId: id, initialAction });
   };
 
-  const handleDeleteSubject = (id: string, name: string) => {
+  const handleDeleteSubject = (id: number, name: string) => {
     Alert.alert(
       'Delete Subject',
       `Remove "${name}" and all of its attendance records and timetable slots?`,
@@ -411,11 +397,11 @@ export default function ManageSubjectsScreen() {
     );
   };
 
-  const handleExportCsv = async (kind: 'subjects' | 'subject', targetSubjectId?: string) => {
+  const handleExportCsv = async (kind: 'subjects' | 'subject', subjectId?: number) => {
     if (isExporting) return;
     setIsExporting(true);
     try {
-      await runCsvExportWithFeedback(db, kind, targetSubjectId);
+      await runCsvExportWithFeedback(db, kind, subjectId);
     } finally {
       setIsExporting(false);
     }
@@ -437,12 +423,13 @@ export default function ManageSubjectsScreen() {
 
   return (
     <View style={styles.container}>
+      {/* Header */}
       <View style={[styles.header, { paddingTop: Math.max(insets.top, 20) + Spacing.sm }]}>
         <View style={styles.headerLeft}>
-          <TouchableOpacity onPress={() => router.back()} style={styles.backButton}>
+          <TouchableOpacity accessibilityLabel="Back" accessibilityRole="button" onPress={() => router.back()} style={styles.backButton}>
             <Ionicons name="arrow-back" size={24} color={Colors.dark.text} />
           </TouchableOpacity>
-          <Text style={styles.headerTitle}>Manage Subjects</Text>
+          <Text style={styles.headerTitle}>Subjects</Text>
         </View>
         <TouchableOpacity
           onPress={() => handleExportCsv('subjects')}
@@ -463,9 +450,10 @@ export default function ManageSubjectsScreen() {
         ]}
       >
         <Text style={styles.description}>
-          Tweak held/attended counts or expand a subject below to view which classes you attended by day.
+          Open a subject to see its history or adjust your attendance.
         </Text>
 
+        {/* Add Subject */}
         <View style={styles.addSubjectRow}>
           <TextInput
             style={styles.addSubjectInput}
@@ -476,126 +464,124 @@ export default function ManageSubjectsScreen() {
             onSubmitEditing={handleAddSubject}
           />
           <TouchableOpacity style={styles.addSubjectButton} onPress={handleAddSubject}>
-            <Ionicons name="add" size={20} color="#fff" />
+            <Ionicons name="add" size={20} color={Colors.dark.bg} />
           </TouchableOpacity>
         </View>
 
+        {/* Subjects List */}
         <Text style={styles.sectionTitle}>Subjects ({subjects.length})</Text>
         {subjects.map((subject) => {
-          const stat = subjectStats.find((s) => s.subjectId === subject.id);
+          const stat = subjectStats.find(s => s.subjectId === subject.id);
           const displayHeld = stat ? stat.held : subject.manual_held_offset;
           const displayAttended = stat ? stat.attended : subject.manual_attended_offset;
           const entries = subjectHistory[subject.id] ?? [];
-          const classEntries = entries.filter((e) => e.countsAsClassSession !== false);
-          const attendedLogCount = classEntries.filter((e) => e.status === 'attended').length;
-          const absentLogCount = classEntries.filter((e) => e.status === 'absent').length;
+          const classEntries = entries.filter(e => e.countsAsClassSession !== false);
+          const attendedLogCount = classEntries.filter(e => e.status === 'attended').length;
+          const absentLogCount = classEntries.filter(e => e.status === 'absent').length;
           const isExpanded = expandedSubjectId === subject.id;
-          const historySummary =
-            entries.length === 0
-              ? 'No logs yet'
-              : `${attendedLogCount} attended · ${absentLogCount} absent`;
+
+          const historySummary = !hasSemesterStart && entries.length === 0
+            ? 'Set semester start'
+            : entries.length === 0
+              ? 'No scheduled classes'
+              : absentLogCount > 0
+                ? `${attendedLogCount} attended · ${absentLogCount} absent`
+                : `${attendedLogCount} attended`;
 
           return (
-            <View key={subject.id} style={styles.subjectCard}>
-              <View style={styles.subjectRow}>
-                <Text style={styles.subjectName} numberOfLines={1}>
-                  {subject.name}
-                </Text>
-                <View style={styles.subjectActions}>
-                  <TouchableOpacity onPress={() => openEditModal(subject.id, null)} hitSlop={8}>
-                    <Ionicons name="pencil" size={16} color={Colors.amber} />
-                  </TouchableOpacity>
-                  <TouchableOpacity
-                    onPress={() => handleDeleteSubject(subject.id, subject.name)}
-                    hitSlop={8}
-                  >
-                    <Ionicons name="trash-outline" size={16} color={Colors.rose} />
-                  </TouchableOpacity>
+          <View key={subject.id} style={styles.subjectCard}>
+            <View style={styles.subjectRow}>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.subjectName} numberOfLines={1}>{subject.name}</Text>
+
+                {/* Date-prompted adjustments */}
+                <View style={styles.manualAdjustments}>
+                  <View style={styles.manualStat}>
+                    <Text style={styles.manualStatLabel}>Held:</Text>
+                    <TouchableOpacity onPress={() => openEditModal(subject.id, 'remove_held')} hitSlop={8}>
+                      <Ionicons name="remove-circle-outline" size={20} color={Colors.dark.textMuted} />
+                    </TouchableOpacity>
+                    <Text style={styles.manualStatValue}>{displayHeld}</Text>
+                    <TouchableOpacity onPress={() => openEditModal(subject.id, 'add_held')} hitSlop={8}>
+                      <Ionicons name="add-circle-outline" size={20} color={Colors.dark.textMuted} />
+                    </TouchableOpacity>
+                  </View>
+                  <View style={styles.manualStat}>
+                    <Text style={styles.manualStatLabel}>Attended:</Text>
+                    <TouchableOpacity onPress={() => openEditModal(subject.id, 'remove_attended')} hitSlop={8}>
+                      <Ionicons name="remove-circle-outline" size={20} color={Colors.dark.textMuted} />
+                    </TouchableOpacity>
+                    <Text style={styles.manualStatValue}>{displayAttended}</Text>
+                    <TouchableOpacity onPress={() => openEditModal(subject.id, 'add_attended')} hitSlop={8}>
+                      <Ionicons name="add-circle-outline" size={20} color={Colors.dark.textMuted} />
+                    </TouchableOpacity>
+                  </View>
                 </View>
               </View>
 
-              <View style={styles.manualAdjustments}>
-                <View style={styles.manualStat}>
-                  <Text style={styles.manualStatLabel}>Held:</Text>
-                  <TouchableOpacity
-                    onPress={() => openEditModal(subject.id, 'remove_held')}
-                    hitSlop={8}
-                  >
-                    <Ionicons name="remove-circle-outline" size={20} color={Colors.dark.textMuted} />
-                  </TouchableOpacity>
-                  <Text style={styles.manualStatValue}>{displayHeld}</Text>
-                  <TouchableOpacity
-                    onPress={() => openEditModal(subject.id, 'add_held')}
-                    hitSlop={8}
-                  >
-                    <Ionicons name="add-circle-outline" size={20} color={Colors.dark.textMuted} />
-                  </TouchableOpacity>
-                </View>
-                <View style={styles.manualStat}>
-                  <Text style={styles.manualStatLabel}>Attended:</Text>
-                  <TouchableOpacity
-                    onPress={() => openEditModal(subject.id, 'remove_attended')}
-                    hitSlop={8}
-                  >
-                    <Ionicons name="remove-circle-outline" size={20} color={Colors.dark.textMuted} />
-                  </TouchableOpacity>
-                  <Text style={styles.manualStatValue}>{displayAttended}</Text>
-                  <TouchableOpacity
-                    onPress={() => openEditModal(subject.id, 'add_attended')}
-                    hitSlop={8}
-                  >
-                    <Ionicons name="add-circle-outline" size={20} color={Colors.dark.textMuted} />
-                  </TouchableOpacity>
-                </View>
+              <View style={styles.subjectActions}>
+                <TouchableOpacity
+                  onPress={() => openEditModal(subject.id, null)}
+                  hitSlop={8}
+                >
+                  <Ionicons name="pencil-outline" size={16} color={Colors.dark.textMuted} />
+                </TouchableOpacity>
+                <TouchableOpacity
+                  onPress={() => handleDeleteSubject(subject.id, subject.name)}
+                  hitSlop={8}
+                >
+                  <Ionicons name="trash-outline" size={16} color={Colors.dark.textMuted} />
+                </TouchableOpacity>
               </View>
-
-              <TouchableOpacity
-                style={styles.historyToggle}
-                onPress={() => {
-                  Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-                  if (isExpanded) {
-                    setExpandedSubjectId(null);
-                  } else {
-                    setExpandedSubjectId(subject.id);
-                    setHistoryFilter('all');
-                    setShowAllHistory(false);
-                  }
-                }}
-              >
-                <View style={styles.historyToggleLeft}>
-                  <Ionicons name="calendar-outline" size={14} color={Colors.amber} />
-                  <Text style={styles.historyToggleLabel}>Class Log</Text>
-                </View>
-                <View style={styles.historyToggleRight}>
-                  <Text style={styles.historyToggleSummary}>{historySummary}</Text>
-                  <Ionicons
-                    name={isExpanded ? 'chevron-up' : 'chevron-down'}
-                    size={16}
-                    color={Colors.dark.textMuted}
-                  />
-                </View>
-              </TouchableOpacity>
-
-              {isExpanded && (
-                <SubjectHistorySection
-                  entries={entries}
-                  hasSemesterStart={hasSemesterStart}
-                  manualHeldOffset={subject.manual_held_offset}
-                  manualAttendedOffset={subject.manual_attended_offset}
-                  filter={historyFilter}
-                  showAll={showAllHistory}
-                  isExporting={isExporting}
-                  onFilterChange={(next) => {
-                    setHistoryFilter(next);
-                    setShowAllHistory(false);
-                  }}
-                  onToggleShowAll={() => setShowAllHistory((prev) => !prev)}
-                  onExportSubject={() => handleExportCsv('subject', subject.id)}
-                  onDeleteAdjustment={handleDeleteAdjustment}
-                />
-              )}
             </View>
-          );
+
+            <TouchableOpacity
+              style={styles.historyToggle}
+              onPress={() => {
+                Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                if (isExpanded) {
+                  setExpandedSubjectId(null);
+                } else {
+                  setExpandedSubjectId(subject.id);
+                  setHistoryFilter('all');
+                  setShowAllHistory(false);
+                }
+              }}
+            >
+              <View style={styles.historyToggleLeft}>
+                <Ionicons name="calendar-outline" size={14} color={Colors.amber} />
+                <Text style={styles.historyToggleLabel}>Class Log</Text>
+              </View>
+              <View style={styles.historyToggleRight}>
+                <Text style={styles.historyToggleSummary}>{historySummary}</Text>
+                <Ionicons
+                  name={isExpanded ? 'chevron-up' : 'chevron-down'}
+                  size={16}
+                  color={Colors.dark.textMuted}
+                />
+              </View>
+            </TouchableOpacity>
+
+            {isExpanded && (
+              <SubjectHistorySection
+                entries={entries}
+                hasSemesterStart={hasSemesterStart}
+                manualHeldOffset={subject.manual_held_offset}
+                manualAttendedOffset={subject.manual_attended_offset}
+                filter={historyFilter}
+                showAll={showAllHistory}
+                isExporting={isExporting}
+                onFilterChange={(next) => {
+                  setHistoryFilter(next);
+                  setShowAllHistory(false);
+                }}
+                onToggleShowAll={() => setShowAllHistory((prev) => !prev)}
+                onExportSubject={() => handleExportCsv('subject', subject.id)}
+                onDeleteAdjustment={handleDeleteAdjustment}
+              />
+            )}
+          </View>
+        );
         })}
       </ScrollView>
 
@@ -628,11 +614,10 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     paddingBottom: Spacing.base,
     paddingHorizontal: Spacing.xl,
-    backgroundColor: Colors.dark.bgElevated,
-    borderBottomWidth: 1,
-    borderBottomColor: Colors.dark.border,
+    backgroundColor: Colors.dark.bg,
   },
   headerLeft: {
+    flexShrink: 1,
     flexDirection: 'row',
     alignItems: 'center',
   },
@@ -654,9 +639,13 @@ const styles = StyleSheet.create({
   },
   backButton: {
     marginRight: Spacing.md,
+    width: 44, height: 44, borderRadius: 22,
+    backgroundColor: Colors.dark.bgCard, alignItems: 'center', justifyContent: 'center',
   },
   headerTitle: {
-    fontSize: Typography.size.lg,
+    flexShrink: 1,
+    letterSpacing: -0.8,
+    fontSize: Typography.size.xl,
     fontWeight: Typography.weight.bold,
     color: Colors.dark.text,
   },
@@ -731,7 +720,7 @@ const styles = StyleSheet.create({
   manualAdjustments: {
     flexDirection: 'row',
     gap: Spacing.md,
-    marginTop: 8,
+    marginTop: 4,
   },
   manualStat: {
     flexDirection: 'row',
@@ -837,15 +826,15 @@ const styles = StyleSheet.create({
     borderColor: Colors.dark.border,
   },
   filterChipActive: {
-    backgroundColor: Colors.rose,
-    borderColor: Colors.rose,
+    backgroundColor: Colors.brand,
+    borderColor: Colors.brand,
   },
   filterChipText: {
     fontSize: Typography.size.xs,
     color: Colors.dark.textSecondary,
   },
   filterChipTextActive: {
-    color: '#fff',
+    color: Colors.dark.bg,
     fontWeight: Typography.weight.semibold,
   },
   historyList: {
@@ -857,17 +846,12 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     backgroundColor: Colors.dark.bgElevated,
     borderRadius: BorderRadius.sm,
-    paddingVertical: Spacing.sm,
-    paddingHorizontal: Spacing.md,
+    paddingVertical: Spacing.xs + 2,
+    paddingHorizontal: Spacing.sm,
   },
   historyRowInfo: {
     flex: 1,
     marginRight: Spacing.sm,
-  },
-  historyRowActions: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: Spacing.xs,
   },
   historyDate: {
     fontSize: Typography.size.xs,
@@ -879,11 +863,16 @@ const styles = StyleSheet.create({
     color: Colors.dark.textMuted,
     marginTop: 1,
   },
+  historyBadgeGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.xs,
+  },
   statusBadge: {
+    paddingVertical: 2,
+    paddingHorizontal: Spacing.sm,
     borderRadius: BorderRadius.sm,
     borderWidth: 1,
-    paddingVertical: 3,
-    paddingHorizontal: Spacing.sm,
   },
   statusBadgeText: {
     fontSize: Typography.size.xs,
@@ -891,11 +880,11 @@ const styles = StyleSheet.create({
   },
   showMoreButton: {
     alignItems: 'center',
-    paddingVertical: Spacing.xs,
+    paddingVertical: Spacing.xs + 2,
   },
   showMoreText: {
     fontSize: Typography.size.xs,
-    fontWeight: Typography.weight.medium,
+    fontWeight: Typography.weight.semibold,
     color: Colors.amber,
   },
 });

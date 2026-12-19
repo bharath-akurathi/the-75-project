@@ -15,7 +15,7 @@ import Svg, { Circle, Line } from 'react-native-svg';
 import {
   formatAttendancePercentage,
   isAttendanceEligible,
-} from '@/lib/database/calculations';
+} from '@/database/calculations';
 import { Colors } from '@/theme/colors';
 import { Typography } from '@/theme/typography';
 
@@ -31,6 +31,9 @@ interface AttendanceRingProps {
   sublabel?: string;
 }
 
+/**
+ * Renders a circular attendance percentage gauge with a 75% threshold marker.
+ */
 export function AttendanceRing({
   percentage,
   attended,
@@ -60,10 +63,10 @@ export function AttendanceRing({
   const color = getColor();
 
   const center = size / 2;
-  const radius = (size - strokeWidth) / 2;
+  const radius = (size - strokeWidth) / 2 - 12;
   const circumference = 2 * Math.PI * radius;
 
-  const progress = useSharedValue(displayPercentage / 100);
+  const progress = useSharedValue(0);
 
   useEffect(() => {
     progress.value = withTiming(displayPercentage / 100, {
@@ -76,9 +79,10 @@ export function AttendanceRing({
     strokeDashoffset: circumference * (1 - progress.value),
   }));
 
+  // Radial tick mark at 75% (starting from top -90deg -> 180deg = 9 o'clock)
   const thresholdAngleRad = ((0.75 * 360 - 90) * Math.PI) / 180;
   const tickInnerR = radius - strokeWidth * 0.55;
-  const tickOuterR = radius + strokeWidth * 0.55;
+  const tickOuterR = radius + strokeWidth * 0.8;
   const x1 = center + tickInnerR * Math.cos(thresholdAngleRad);
   const y1 = center + tickInnerR * Math.sin(thresholdAngleRad);
   const x2 = center + tickOuterR * Math.cos(thresholdAngleRad);
@@ -87,6 +91,20 @@ export function AttendanceRing({
   return (
     <View style={[styles.container, { width: size, height: size }]}>
       <Svg width={size} height={size}>
+        {Array.from({ length: 60 }, (_, index) => (
+          <Line
+            key={index}
+            x1={center}
+            x2={center}
+            y1={1}
+            y2={index % 5 === 0 ? 8 : 5}
+            rotation={index * 6}
+            originX={center}
+            originY={center}
+            stroke={index === 45 ? Colors.brand : Colors.dark.textMuted}
+            strokeWidth={index % 5 === 0 ? 2 : 1}
+          />
+        ))}
         <Circle
           cx={center}
           cy={center}
@@ -126,7 +144,8 @@ export function AttendanceRing({
             isZeroHeld ? styles.noClassesText : styles.percentageText,
             { color },
           ]}
-          numberOfLines={2}
+          adjustsFontSizeToFit
+          numberOfLines={isZeroHeld ? 2 : 1}
         >
           {percentageLabel}
         </Text>
@@ -143,13 +162,14 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   centerContent: {
+    paddingHorizontal: 30,
     alignItems: 'center',
     justifyContent: 'center',
   },
   percentageText: {
     fontSize: Typography.size['3xl'],
     fontWeight: Typography.weight.heavy,
-    letterSpacing: Typography.letterSpacing.tight,
+    letterSpacing: -1.6,
   },
   noClassesText: {
     fontSize: Typography.size.md,
@@ -166,6 +186,6 @@ const styles = StyleSheet.create({
   sublabel: {
     fontSize: Typography.size.xs,
     color: Colors.dark.textMuted,
-    marginTop: 1,
+    marginTop: 2,
   },
 });

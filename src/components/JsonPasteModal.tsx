@@ -1,6 +1,7 @@
 /**
  * The 75 Project — JSON Paste Modal
- * Modal for pasting LLM-generated timetable JSON with per-session lab prompt
+ * Supports copy-and-paste v2 time-based and legacy v1 period-number JSON extraction,
+ * plus Merge vs Full Replacement mode and user-chosen effective date.
  */
 
 import React, { useState } from 'react';
@@ -16,43 +17,82 @@ import {
   Platform,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import DateTimePicker from '@react-native-community/datetimepicker';
 import * as Clipboard from 'expo-clipboard';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import { Colors } from '@/theme/colors';
 import { Typography } from '@/theme/typography';
 import { Spacing, BorderRadius } from '@/theme/spacing';
+import { formatDate, formatDateDisplay, parseDate } from '@/utils/dateHelpers';
+import type { ImportMode } from '@/services/timetableImport';
 
-const LLM_PROMPT = `You are extracting a weekly class timetable from an image.
-Return ONLY valid JSON, no markdown, no commentary, in this schema:
+export const LLM_PROMPT = `You are extracting a weekly class timetable from an image.
+Return ONLY valid JSON, no markdown, no commentary, in this schema (every day marked "classes" in "days" MUST have at least 1 entry in "schedule"):
 
 {
-  "slots": [
+  "version": 2,
+  "days": [
+    { "day": "Monday", "status": "classes" },
+    { "day": "Tuesday", "status": "free" },
+    { "day": "Wednesday", "status": "free" },
+    { "day": "Thursday", "status": "free" },
+    { "day": "Friday", "status": "free" },
+    { "day": "Saturday", "status": "free" }
+  ],
+  "schedule": [
     {
       "day": "Monday",
-      "period_number": 1,
-      "end_period_number": null,
       "subject_raw": "exactly as written on the timetable",
-      "is_lab": false
+      "is_lab": false,
+      "start_time": "09:00",
+      "end_time": "10:00"
     }
   ]
 }
 
 Rules:
-- If a cell is empty, contains "...", "---", or indicates no class, set subject_raw to "---" (it will be skipped automatically).
-- Set "is_lab" to true if the subject is a lab/practical session.
-- Attendance is tracked per session (1 lab session = 1 class). If a lab spans multiple consecutive periods (e.g. periods 2 to 3), create ONE slot with "period_number": 2, "end_period_number": 3, and "is_lab": true (leave "end_period_number" null for single-period classes).
-- Never invent a subject or period that isn't visible in the source.`;
+- Replace "free" with "classes" for any weekday that has classes, and include ALL visible classes for that weekday in "schedule".
+- Never mark a day "classes" without including its rows in "schedule", and never mark a day "free" if it has rows in "schedule". Mark cropped/blurry/missing weekdays as "unreadable".
+- Use 24-hour HH:MM clock times visible in the timetable.
+- Set "is_lab" to true if the session is a lab/practical. Keep a continuous multi-hour lab as ONE row with its full start_time and end_time.
+- Keep original subject text/abbreviations verbatim; never invent subjects or guess illegible cells (use "???" only when unreadable, or omit free periods).`;
+
+export interface PlannedImportSubmit {
+  jsonText: string;
+  mode: ImportMode;
+  effectiveFrom: string | null;
+  supersedeFuture: boolean;
+}
 
 interface JsonPasteModalProps {
   visible: boolean;
   onClose: () => void;
   onImport: (jsonString: string) => void;
+  allowReplace?: boolean;
+  semesterStart?: string;
+  semesterEnd?: string;
+  laterPlannedCount?: number;
+  onImportPlanned?: (payload: PlannedImportSubmit) => void;
 }
 
-export function JsonPasteModal({ visible, onClose, onImport }: JsonPasteModalProps) {
+export function JsonPasteModal({
+  visible,
+  onClose,
+  onImport,
+  allowReplace = false,
+  semesterStart,
+  semesterEnd,
+  laterPlannedCount = 0,
+  onImportPlanned,
+}: JsonPasteModalProps) {
   const insets = useSafeAreaInsets();
   const [jsonText, setJsonText] = useState('');
   const [promptCopied, setPromptCopied] = useState(false);
+  const [mode, setMode] = useState<ImportMode>('merge');
+  const [effectiveDate, setEffectiveDate] = useState<string>(() => formatDate(new Date()));
+  const [useWholeSemester, setUseWholeSemester] = useState(false);
+  const [showDatePicker, setShowDatePicker] = useState(false);
+  const [supersedeFuture, setSupersedeFuture] = useState(false);
 
   const handleCopyPrompt = async () => {
     await Clipboard.setStringAsync(LLM_PROMPT);
@@ -62,14 +102,55 @@ export function JsonPasteModal({ visible, onClose, onImport }: JsonPasteModalPro
 
   const handleImport = () => {
     if (!jsonText.trim()) {
-      Alert.alert('Empty Input', 'Please paste the JSON from your LLM first.');
+      Alert.alert('Empty Input', 'Please paste the JSON from your AI tool first.');
       return;
     }
+
+    if (onImportPlanned) {
+      const targetEffectiveFrom = useWholeSemester ? null : effectiveDate;
+      if (mode === 'replace') {
+        const scopeLabel = useWholeSemester
+          ? 'Whole Semester'
+          : `from ${effectiveDate} onward`;
+        Alert.alert(
+          'Confirm Full Replacement Scope',
+          `Replacing the entire timetable (${scopeLabel}) will retire omitted weekly classes in that range, even if they do not overlap incoming classes. Continue to preview?`,
+          [
+            { text: 'Cancel', style: 'cancel' },
+            {
+              text: 'Review Plan',
+              onPress: () =>
+                onImportPlanned({
+                  jsonText,
+                  mode,
+                  effectiveFrom: targetEffectiveFrom,
+                  supersedeFuture,
+                }),
+            },
+          ]
+        );
+        return;
+      }
+
+      onImportPlanned({
+        jsonText,
+        mode,
+        effectiveFrom: targetEffectiveFrom,
+        supersedeFuture,
+      });
+      return;
+    }
+
     onImport(jsonText);
   };
 
+  const parsedEffective = (() => {
+    const d = parseDate(effectiveDate);
+    return isNaN(d.getTime()) ? new Date() : d;
+  })();
+
   return (
-    <Modal visible={visible} animationType="slide" presentationStyle="pageSheet">
+    <Modal visible={visible} animationType="slide" presentationStyle="pageSheet" onRequestClose={onClose}>
       <View style={styles.container}>
         <View
           style={[
@@ -77,63 +158,129 @@ export function JsonPasteModal({ visible, onClose, onImport }: JsonPasteModalPro
             Platform.OS !== 'ios' && { paddingTop: Math.max(insets.top, Spacing['2xl']) },
           ]}
         >
-          <Text style={styles.title}>Import Timetable</Text>
+          <Text style={styles.title}>AI Timetable Import</Text>
           <TouchableOpacity onPress={onClose} style={styles.closeButton}>
             <Ionicons name="close" size={24} color={Colors.dark.text} />
           </TouchableOpacity>
         </View>
 
-        <ScrollView style={styles.content} showsVerticalScrollIndicator={false}>
-          <View style={styles.stepContainer}>
-            <View style={styles.stepHeader}>
-              <View style={styles.stepBadge}>
-                <Text style={styles.stepBadgeText}>1</Text>
+        <ScrollView style={styles.scroll} showsVerticalScrollIndicator={false}>
+          {allowReplace && (
+            <View style={styles.step}>
+              <Text style={styles.stepLabel}>IMPORT MODE</Text>
+              <View style={styles.modeRow}>
+                <TouchableOpacity
+                  style={[styles.modeBtn, mode === 'merge' && styles.modeBtnActive]}
+                  onPress={() => setMode('merge')}
+                >
+                  <Text style={[styles.modeBtnTitle, mode === 'merge' && styles.modeBtnTitleActive]}>
+                    Merge
+                  </Text>
+                  <Text style={styles.modeBtnSub}>Keep non-overlapping classes</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[styles.modeBtn, mode === 'replace' && styles.modeBtnActive]}
+                  onPress={() => setMode('replace')}
+                >
+                  <Text style={[styles.modeBtnTitle, mode === 'replace' && styles.modeBtnTitleActive]}>
+                    Replace All
+                  </Text>
+                  <Text style={styles.modeBtnSub}>Retire omitted weekly classes</Text>
+                </TouchableOpacity>
               </View>
-              <Text style={styles.stepTitle}>Copy this prompt</Text>
+
+              {mode === 'replace' && (
+                <View style={styles.warningNote}>
+                  <Ionicons name="information-circle-outline" size={16} color={Colors.warning} />
+                  <Text style={styles.warningNoteText}>
+                    Full replacement retires omitted classes from your chosen date onward, even when they do not overlap incoming times.
+                  </Text>
+                </View>
+              )}
+
+              <View style={styles.dateHeader}>
+                <Text style={styles.stepLabel}>FIRST EFFECTIVE DATE</Text>
+                <TouchableOpacity
+                  style={styles.wholeSemBtn}
+                  onPress={() => setUseWholeSemester((v) => !v)}
+                >
+                  <Ionicons
+                    name={useWholeSemester ? 'checkbox' : 'square-outline'}
+                    size={16}
+                    color={useWholeSemester ? Colors.brand : Colors.dark.textMuted}
+                  />
+                  <Text style={styles.wholeSemText}>Whole Semester</Text>
+                </TouchableOpacity>
+              </View>
+
+              {!useWholeSemester && (
+                <TouchableOpacity
+                  style={styles.dateBtn}
+                  onPress={() => setShowDatePicker(true)}
+                >
+                  <Ionicons name="calendar-outline" size={16} color={Colors.brand} />
+                  <Text style={styles.dateBtnText}>
+                    Effective from {formatDateDisplay(parsedEffective)} ({effectiveDate})
+                  </Text>
+                </TouchableOpacity>
+              )}
+
+              {(semesterStart || semesterEnd) && (
+                <Text style={styles.metaText}>
+                  Semester window: {semesterStart || 'Unset'} → {semesterEnd || 'Open-ended'}
+                </Text>
+              )}
+
+              {laterPlannedCount > 0 && (
+                <TouchableOpacity
+                  style={styles.supersedeRow}
+                  onPress={() => setSupersedeFuture((v) => !v)}
+                >
+                  <Ionicons
+                    name={supersedeFuture ? 'checkbox' : 'square-outline'}
+                    size={16}
+                    color={supersedeFuture ? Colors.warning : Colors.dark.textMuted}
+                  />
+                  <Text style={styles.supersedeText}>
+                    Supersede {laterPlannedCount} later planned change(s)
+                  </Text>
+                </TouchableOpacity>
+              )}
             </View>
-            <Text style={styles.stepDescription}>
-              Send this to ChatGPT, Gemini, or Claude along with a photo of your timetable.
+          )}
+
+          <View style={styles.step}>
+            <Text style={styles.stepLabel}>STEP 1</Text>
+            <Text style={styles.stepTitle}>Copy the extraction prompt</Text>
+            <Text style={styles.stepDesc}>
+              Paste this prompt + your timetable image into your chosen AI tool. Your chosen effective date above always stays in your control.
             </Text>
-
-            <View style={styles.promptBox}>
-              <ScrollView style={styles.promptScroll} nestedScrollEnabled>
-                <Text style={styles.promptText}>{LLM_PROMPT}</Text>
-              </ScrollView>
-            </View>
-
             <TouchableOpacity style={styles.copyButton} onPress={handleCopyPrompt}>
               <Ionicons
-                name={promptCopied ? 'checkmark-circle' : 'copy-outline'}
+                name={promptCopied ? 'checkmark' : 'copy-outline'}
                 size={18}
-                color={promptCopied ? Colors.success : Colors.amber}
+                color={promptCopied ? Colors.success : Colors.brand}
               />
-              <Text style={[styles.copyButtonText, promptCopied && { color: Colors.success }]}>
-                {promptCopied ? 'Copied!' : 'Copy Prompt'}
+              <Text style={[styles.copyText, promptCopied && { color: Colors.success }]}>
+                {promptCopied ? 'Prompt Copied!' : 'Copy Extraction Prompt'}
               </Text>
             </TouchableOpacity>
           </View>
 
-          <View style={styles.stepContainer}>
-            <View style={styles.stepHeader}>
-              <View style={styles.stepBadge}>
-                <Text style={styles.stepBadgeText}>2</Text>
-              </View>
-              <Text style={styles.stepTitle}>Paste the result</Text>
-            </View>
-            <Text style={styles.stepDescription}>
-              Paste the JSON that the AI generated below.
-            </Text>
-
+          <View style={styles.step}>
+            <Text style={styles.stepLabel}>STEP 2</Text>
+            <Text style={styles.stepTitle}>Paste the JSON output</Text>
             <TextInput
-              style={styles.textInput}
+              style={styles.jsonInput}
               multiline
+              numberOfLines={10}
+              placeholder='Paste JSON here (v2 { "version": 2, "days": [...], "schedule": [...] } or legacy { "slots": [...] })'
+              placeholderTextColor={Colors.dark.textMuted}
               value={jsonText}
               onChangeText={setJsonText}
-              placeholder='{"slots": [...]}'
-              placeholderTextColor={Colors.dark.textMuted}
-              textAlignVertical="top"
               autoCapitalize="none"
               autoCorrect={false}
+              textAlignVertical="top"
             />
           </View>
         </ScrollView>
@@ -141,18 +288,37 @@ export function JsonPasteModal({ visible, onClose, onImport }: JsonPasteModalPro
         <View
           style={[
             styles.footer,
-            { paddingBottom: Math.max(insets.bottom, Spacing.xl) + Spacing.base },
+            Platform.OS !== 'ios' && { paddingBottom: Math.max(insets.bottom, Spacing.lg) },
           ]}
         >
           <TouchableOpacity
             style={[styles.importButton, !jsonText.trim() && styles.importButtonDisabled]}
             onPress={handleImport}
-            disabled={!jsonText.trim()}
           >
-            <Ionicons name="download-outline" size={20} color="#fff" />
-            <Text style={styles.importButtonText}>Import Timetable</Text>
+            <Ionicons name="sparkles" size={18} color="#FFFFFF" />
+            <Text style={styles.importText}>
+              {onImportPlanned ? 'Validate & Preview' : 'Import Timetable'}
+            </Text>
           </TouchableOpacity>
         </View>
+
+        {showDatePicker && (
+          <DateTimePicker
+            value={parsedEffective}
+            mode="date"
+            display={Platform.OS === 'ios' ? 'spinner' : 'default'}
+            themeVariant="dark"
+            onChange={(event, selectedDate) => {
+              if (Platform.OS === 'android') setShowDatePicker(false);
+              if (event.type === 'dismissed' || !selectedDate) {
+                setShowDatePicker(false);
+                return;
+              }
+              setEffectiveDate(formatDate(selectedDate));
+              if (Platform.OS === 'ios') setShowDatePicker(false);
+            }}
+          />
+        )}
       </View>
     </Modal>
   );
@@ -165,11 +331,12 @@ const styles = StyleSheet.create({
   },
   header: {
     flexDirection: 'row',
-    justifyContent: 'space-between',
     alignItems: 'center',
-    paddingHorizontal: Spacing.xl,
+    justifyContent: 'space-between',
+    padding: Spacing.lg,
     paddingTop: Spacing['2xl'],
-    paddingBottom: Spacing.base,
+    borderBottomWidth: 1,
+    borderBottomColor: Colors.dark.border,
   },
   title: {
     fontSize: Typography.size.xl,
@@ -179,107 +346,170 @@ const styles = StyleSheet.create({
   closeButton: {
     padding: Spacing.xs,
   },
-  content: {
+  scroll: {
     flex: 1,
-    paddingHorizontal: Spacing.xl,
+    padding: Spacing.lg,
   },
-  stepContainer: {
-    marginBottom: Spacing['2xl'],
+  step: {
+    marginBottom: Spacing.xl,
   },
-  stepHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginBottom: Spacing.sm,
-  },
-  stepBadge: {
-    width: 28,
-    height: 28,
-    borderRadius: 14,
-    backgroundColor: Colors.rose,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginRight: Spacing.md,
-  },
-  stepBadgeText: {
-    fontSize: Typography.size.sm,
+  stepLabel: {
+    fontSize: Typography.size.xs,
     fontWeight: Typography.weight.bold,
-    color: '#fff',
+    color: Colors.brand,
+    letterSpacing: Typography.letterSpacing.wider,
+    marginBottom: Spacing.xs,
   },
   stepTitle: {
     fontSize: Typography.size.md,
     fontWeight: Typography.weight.semibold,
     color: Colors.dark.text,
+    marginBottom: Spacing.xs,
   },
-  stepDescription: {
+  stepDesc: {
     fontSize: Typography.size.sm,
     color: Colors.dark.textSecondary,
     marginBottom: Spacing.md,
-    marginLeft: 40,
+    lineHeight: 20,
   },
-  promptBox: {
+  modeRow: {
+    flexDirection: 'row',
+    gap: Spacing.sm,
+    marginBottom: Spacing.sm,
+  },
+  modeBtn: {
+    flex: 1,
     backgroundColor: Colors.dark.bgCard,
     borderRadius: BorderRadius.md,
-    padding: Spacing.base,
-    maxHeight: 200,
     borderWidth: 1,
     borderColor: Colors.dark.border,
+    padding: Spacing.md,
   },
-  promptScroll: {
-    maxHeight: 180,
+  modeBtnActive: {
+    backgroundColor: Colors.brandWash,
+    borderColor: Colors.brand,
   },
-  promptText: {
-    fontSize: Typography.size.xs,
-    fontFamily: Typography.fontFamily.mono,
+  modeBtnTitle: {
+    fontSize: Typography.size.sm,
+    fontWeight: Typography.weight.bold,
     color: Colors.dark.textSecondary,
-    lineHeight: Typography.size.xs * Typography.lineHeight.relaxed,
+  },
+  modeBtnTitleActive: {
+    color: Colors.brand,
+  },
+  modeBtnSub: {
+    fontSize: 11,
+    color: Colors.dark.textMuted,
+    marginTop: 2,
+  },
+  warningNote: {
+    flexDirection: 'row',
+    gap: Spacing.xs,
+    backgroundColor: Colors.warningBg,
+    borderRadius: BorderRadius.sm,
+    padding: Spacing.sm,
+    marginBottom: Spacing.sm,
+  },
+  warningNoteText: {
+    flex: 1,
+    fontSize: Typography.size.xs,
+    color: Colors.warning,
+    lineHeight: 17,
+  },
+  dateHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginTop: Spacing.xs,
+  },
+  wholeSemBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  wholeSemText: {
+    fontSize: Typography.size.xs,
+    color: Colors.dark.textSecondary,
+  },
+  dateBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.sm,
+    backgroundColor: Colors.dark.bgCard,
+    borderRadius: BorderRadius.md,
+    borderWidth: 1,
+    borderColor: Colors.dark.border,
+    padding: Spacing.md,
+    marginTop: Spacing.xs,
+  },
+  dateBtnText: {
+    fontSize: Typography.size.sm,
+    fontWeight: Typography.weight.semibold,
+    color: Colors.dark.text,
+  },
+  metaText: {
+    fontSize: 11,
+    color: Colors.dark.textMuted,
+    marginTop: 4,
+  },
+  supersedeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: Spacing.xs,
+    marginTop: Spacing.sm,
+  },
+  supersedeText: {
+    fontSize: Typography.size.xs,
+    color: Colors.warning,
   },
   copyButton: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 6,
-    marginTop: Spacing.md,
-    paddingVertical: Spacing.sm,
-    borderRadius: BorderRadius.sm,
+    gap: Spacing.sm,
+    backgroundColor: Colors.brandWash,
     borderWidth: 1,
-    borderColor: Colors.amber,
+    borderColor: Colors.brand,
+    borderRadius: BorderRadius.md,
+    paddingVertical: Spacing.md,
   },
-  copyButtonText: {
-    fontSize: Typography.size.sm,
-    fontWeight: Typography.weight.medium,
-    color: Colors.amber,
+  copyText: {
+    fontSize: Typography.size.base,
+    fontWeight: Typography.weight.semibold,
+    color: Colors.brand,
   },
-  textInput: {
+  jsonInput: {
     backgroundColor: Colors.dark.bgCard,
     borderRadius: BorderRadius.md,
-    padding: Spacing.base,
-    minHeight: 150,
-    fontSize: Typography.size.sm,
-    fontFamily: Typography.fontFamily.mono,
-    color: Colors.dark.text,
     borderWidth: 1,
     borderColor: Colors.dark.border,
+    padding: Spacing.md,
+    color: Colors.dark.text,
+    fontFamily: Typography.fontFamily.mono,
+    fontSize: Typography.size.sm,
+    minHeight: 180,
   },
   footer: {
-    paddingHorizontal: Spacing.xl,
-    paddingBottom: Spacing['3xl'],
-    paddingTop: Spacing.base,
+    padding: Spacing.lg,
+    paddingBottom: Spacing['2xl'],
+    borderTopWidth: 1,
+    borderTopColor: Colors.dark.border,
   },
   importButton: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 8,
-    backgroundColor: Colors.rose,
-    paddingVertical: Spacing.base,
+    gap: Spacing.sm,
+    backgroundColor: Colors.brand,
     borderRadius: BorderRadius.md,
+    paddingVertical: Spacing.base,
   },
   importButtonDisabled: {
     opacity: 0.4,
   },
-  importButtonText: {
+  importText: {
     fontSize: Typography.size.md,
-    fontWeight: Typography.weight.semibold,
-    color: '#fff',
+    fontWeight: Typography.weight.bold,
+    color: '#FFFFFF',
   },
 });

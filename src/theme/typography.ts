@@ -14,7 +14,7 @@ export const Typography = {
 
   // Size scale
   size: {
-    xs: 11,
+    xs: 12,
     sm: 13,
     base: 15,
     md: 17,
@@ -44,7 +44,7 @@ export const Typography = {
 
   // Letter spacing
   letterSpacing: {
-    tight: -0.5,
+    tight: -1.2,
     normal: 0,
     wide: 0.5,
     wider: 1.0,

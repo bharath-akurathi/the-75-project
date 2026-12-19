@@ -1,132 +1,86 @@
-<div align="center">
-  <img src="logos/logo.png" width="120" alt="The 75 Project Logo" />
-</div>
+# The 75 Project (v2)
 
-# The 75 Project (v3.0.0)
+The 75 Project is a mobile-first, offline-first attendance tracker built with Expo and SQLite to help JNTUH students track daily classes accurately and stay above the 75% attendance requirement.
 
-An offline-first, regulation-aware, cloud-syncable attendance tracker built for JNTUH students on **Expo SDK 57** (`React Native 0.86`, `React 19`, `TypeScript`, `expo-sqlite`). Works immediately offline in **Guest Mode** with zero backend configuration, and optionally pairs with **Supabase** + a **FastAPI** backend for cloud sync, class groups, and AI timetable photo extraction.
+## Features in v2
 
----
+- **Guided Onboarding & Exact Attendance Engine:**
+  - Setup flow (`welcome` → `mode` → `semester` → `periods` → `timetable` → `done`) supporting **Aggregate** (overall 75%) or **Per-Subject** (individual 75%) calculation modes, explicit semester start/end boundaries `[semester_start, min(today, semester_end)]`, and open-ended mode when semester end is unset.
+  - Exact integer eligibility evaluation (`4 * attended >= 3 * held`) with 2-decimal precision (`74.51%`, explicit below-target indicators, safe bunks, classes needed, and `"No classes held"` when `0/0`) kept consistent across all screens and exports.
+- **Today Dashboard & Date Carousel:**
+  - Dark obsidian-and-graphite UI with an animated 75% dial (`AttendanceRing`), date navigation scrolled to today, chronological period cards (`PeriodCard`) ordered by clock times, multi-period lab support, one-tap status cycling (`Attended` → `Absent` → `Cancelled` — where cancelled contributes `0/0`), exam-day pause banners, and stale-fetch cancellation during rapid date switching.
+- **Time-Interval Weekly Schedule & Period Timings Editor:**
+  - **Settings → Period Timings & Shift All (`manage-timings`):** Edit default and weekday-specific (`Monday`–`Saturday`) period templates with native pickers, insert periods before existing slots, copy templates across weekdays, optionally propagate template edits to matching classes, or bulk-shift selected weekdays by signed minutes (`+30`, `-15`) bounded cleanly to each revision's `[effective_from, effective_to]` intersection with strict date-range validation.
+  - **Settings → Weekly Schedule (`manage-schedule`):** Unified schedule editor to add, edit, move across weekdays, duplicate, inspect historical revisions, resolve overlaps/missing timings, and retire/delete classes across 4 effective scopes (**From Today**, **From Specific Date**, **Whole Semester**, and **Custom Date Range**) clamped to existing revision bounds so disjoint future classes are never falsely flagged or removed.
+  - Validates unconfigured period numbers (rejecting manual additions like empty/unmapped periods when templates exist) and prevents conflicting duplicate schedule UI paths.
+- **Conflict Resolution & Attendance Mark Reconciliation:**
+  - Checks half-open time-interval overlaps (`start_minute < other_end && end_minute > other_start`) across shared weekday occurrences and executes resolutions atomically (`resolveScheduleConflictAtomic` inside a SQLite transaction: shorten incoming, shorten existing, shift existing with cascade checks, or replace existing).
+  - Prompts an interactive **Reconcile Recorded Attendance** flow (**Preserve Recorded Dates**, **Start After Last Mark**, **Discard Affected Marks**, or **Cancel**) across manual edits, moves, conflict replacements, and whole-semester multi-revision deletions (`retireSlotInScope`), excluding preserved dates from replacement slices so original attendance ownership remains intact.
+- **AI Timetable Import with Transactional Preview & Drift Protection:**
+  - Accepts both **v2 time-based JSON** (`{ version: 2, days: [...], schedule: [...] }`) and **legacy v1 period JSON** (`{ slots: [...] }`), enforcing weekday coverage consistency and preserving custom `attendance_units`.
+  - Supports **Merge** and **Replace All** from a selected effective date (with future revision protection) and interactive review for subject abbreviations (`SubjectAliases`), independent matching of same-name **Theory** vs **Lab** classes, ambiguous meeting selection, free-day confirmation, and attendance mark reconciliation.
+  - Runs live-DB revalidation and all writes in a single atomic transaction (`revalidateAndApplyTimetableImport` / `PlanStaleError`), fingerprinting full revision metadata and affected attendance record states (status, date, `class_id`, `subject_id`, `units`) so stale previews are never applied silently.
+- **Manage Subjects, Dated Adjustments, Insights & Exam Phases:**
+  - **Manage Subjects (`manage-subjects`) & Insights (`insights`):** Inspect chronological per-subject class logs, search subjects/logs, and add or undo dated manual attendance adjustments (`held` attended/absent or `attended`-only deltas) with date selection and legacy offset separation.
+  - **Exam Phases (`manage-exams`):** Configure unlimited exam date windows that automatically exclude exam days (including retroactive exams) from totals without destroying underlying exceptions if an exam range is removed.
+- **Complete RFC 4180 CSV Exports:**
+  - Exports files reliably to durable app document storage and opens the native share sheet (`expo-file-system` + `expo-sharing`) for **Single Subject CSV**, **All Subjects Summary & Log CSV**, and **Entire Data CSV**.
+  - Full exports include `## PREFERENCES`, `## SUBJECTS SUMMARY`, `## PERIOD TIMINGS`, `## PERIOD TIMING TEMPLATES` (default and weekday-specific overrides), `## SUBJECT ALIASES`, `## TIMETABLE SLOTS`, `## SCHEDULE REVISIONS`, `## EXAM PERIODS`, `## DAILY EXCEPTIONS`, `## DAILY EXCEPTION DETAILS` (`Class ID`, clock times, minute bounds, `Units`), `## MANUAL ADJUSTMENTS`, and `## CLASS ATTENDANCE LOG`.
+- **Non-Destructive Versioned SQLite Schema (`user_version = 7`):**
+  - Upgrades legacy V1–V5 and V6 databases transactionally with schema verification before bumping `user_version = 7`, backfilling stable `class_id` identities, hydrating configurable period timings per revision (`class_id`, weekday, and effective date bounds), and flagging unconfigured or invalid-interval slots (`needs_resolution = 1`) while preserving all attendance records.
 
-## Key Features
+## Running the App Locally
 
-- **Unified Offline-First SQLite + Cloud Sync:** Single `the75.db` database (`PRAGMA user_version = 6`, 12 UUID-backed tables) across all screens, background `pending_sync` outbox when Supabase is configured, and lossless non-destructive V1/V2 → V3 local migration.
-- **Exact 75% Attendance Engine:** Integer-exact eligibility (`4 * attended >= 3 * held`) with 2-decimal precision (`74.51%`, `75.00%`, `No classes held`), supporting both **Aggregate** and **Per-Subject** modes, bounded strictly to `[semester_start, min(today, semester_end)]`.
-- **Versioned Schedules, Multi-Period Labs & Exam Ranges:** Supports **From Today Onward** vs **Whole Semester** timetable edits, per-session multi-period labs (`end_period_number` / `period_span`), overlap validation on imports & manual additions, conflict preservation (`needs_resolution`), and multi-day exam/holiday ranges (`academic_calendar`).
-- **Class Log, Dated Adjustments & CSV Exports:** View per-subject daily attendance logs, record dated manual held/attended additions or removals with optional notes and undo support (`manual_adjustments`), and export **Single-Subject**, **All-Subjects**, or complete **Entire-Data** RFC 4180 CSV snapshots via `expo-sharing` or `FileSystem.documentDirectory`.
-- **Dashboard, Insights & v3 Extras:** Race-safe Today dashboard with 3-second Undo Toast, Retroactive Catch-Up modal, Extra Class recording (`daily_overrides`), interactive SVG `AttendanceRing`, 5-week `CalendarHeatmap`, Bunk Meter, Evidence Log attachments (`/evidence`), Class Groups (`/class-groups`), local notifications, and Dark / Light / System themes.
-
----
-
-## Repository Branches
-
-| Branch | Purpose |
-|---|---|
-| `main` | Current **v3.0.0** production branch (v2 correctness fixes ported + full v3 stack) |
-| `v3` | v3 integration/staging branch merged into `main` |
-| `v2` | Archived offline-only **v2.0.0** branch |
-| `v1` | Archived original **v1** branch |
-
----
-
-## Project Structure
-
-```text
-the-75-project/
-├── app.json                  # Expo SDK 57 config, plugins, permissions & EAS metadata
-├── eas.json                  # EAS build profiles (preview/production APK, development)
-├── metro.config.js           # Metro config + EXPO_ROUTER_DISABLE_NATIVE_TABS_MD
-├── src/
-│   ├── app/                  # Expo Router screens ((auth), (onboarding), (tabs), modals)
-│   ├── components/           # UI components (AttendanceRing, CalendarHeatmap, modals, etc.)
-│   ├── lib/
-│   │   ├── auth/             # AuthContext (Guest + Supabase Auth) and offline guard
-│   │   ├── database/         # Schema, migrations, queries, calculations, sync outbox, SQLite tests
-│   │   ├── notifications/    # Local notification service & scheduling
-│   │   ├── overrides/        # Crowd claims & day swap helpers
-│   │   ├── regulation/       # JNTUH regulation profile rules & tests
-│   │   └── theme/            # Design tokens & Dark/Light/System ThemeContext
-│   ├── theme/                # Base color, typography & spacing constants
-│   └── utils/                # Date helpers, JSON timetable validator, CSV export & share service
-├── supabase/migrations/      # Postgres schema, RLS policies, regulation seeds & evidence SQL
-├── backend/                  # FastAPI microservice (AI timetable extraction + class-group APIs)
-└── documents/                # Setup, Testing & Deployment, Contributing & SRS docs
-```
-
----
-
-## Quick Start (Mobile App)
-
-1. **Install dependencies:**
-   ```bash
-   npm install
-   ```
-
-2. **Environment variables (optional for Guest Mode):**
-   Guest/offline tracking works immediately with no `.env` file. To enable Supabase Auth, cloud sync, class groups, or the FastAPI extraction proxy, copy `.env.example` to `.env` and fill in the client variables:
-   ```env
-   EXPO_PUBLIC_SUPABASE_URL=your_supabase_url
-   EXPO_PUBLIC_SUPABASE_ANON_KEY=your_supabase_anon_key
-   EXPO_PUBLIC_API_URL=http://localhost:8000
-   ```
-
-3. **Start Expo (SDK 57):**
-   ```bash
-   npx expo start
-   ```
-
----
-
-## Verification & Checks
-
-Run all automated checks from the repository root:
+Compatible with **Expo Go (SDK 57)**:
 
 ```bash
-npm test -- --runInBand --watchman=false   # Jest unit & real node:sqlite integration suite (10 suites, 81 tests)
-npx tsc --noEmit                           # TypeScript strict check
-npx eslint --quiet src/                    # ESLint check (0 errors)
-npx expo export --platform all --max-workers 2  # Production bundle check (Android, iOS, Web)
+npm install
+npm start
 ```
 
----
+Scan the QR code with the Expo Go app on your phone (or press `a` / `i` / `w` in the terminal for Android, iOS, or Web).
 
-## Backend & Supabase Setup (Optional)
+## Tests & Type Checking
 
-1. **Supabase SQL Migrations:** Apply the files in `supabase/migrations/` in numeric order (`001_initial_schema.sql` → `004_evidence.sql`).
-2. **FastAPI Service (`/backend`):** Provides `GET /health`, `POST /parse-image`, `POST /class-group`, `GET /timetable/code/{share_code}`, `POST /class-group/join`, and `POST /crowd-report` (also deployable via `backend/Dockerfile` or `render.yaml`):
-   ```bash
-   cd backend
-   python3 -m venv venv
-   source venv/bin/activate
-   pip install -r requirements.txt
-   uvicorn main:app --reload --port 8000
-   ```
-   Backend environment variables (see `.env.example` — never place `SUPABASE_SERVICE_KEY`, `NIM_API_KEY`, or `OPENROUTER_API_KEY` in client bundles):
-   - `EXPO_PUBLIC_SUPABASE_URL`
-   - `EXPO_PUBLIC_SUPABASE_ANON_KEY`
-   - `SUPABASE_SERVICE_KEY`
-   - `NIM_API_KEY` (and optional `OPENROUTER_API_KEY`, `JWKS_CACHE_LIFESPAN_SECONDS=600`)
-
----
-
-## Building the Android APK
-
-Both `preview` and `production` profiles in `eas.json` are configured with `"android": { "buildType": "apk" }` and `EXPO_ROUTER_DISABLE_NATIVE_TABS_MD=1`:
+The Jest suite (11 suites / 104 tests) covers end-to-end SQLite migrations & integrations (`sqliteIntegration.test.ts` and `timetableUpgrade.test.ts` using Node `node:sqlite`), attendance calculations, transactional queries & conflict/reconciliation rules, CSV builders/service, JSON validation, date helpers, and UI rendering:
 
 ```bash
-# Installable release APK via EAS
-npx eas-cli build --platform android --profile preview
-# Or using the production profile
-npx eas-cli build --platform android --profile production
+npm test -- --runInBand --watchman=false
+npx tsc --noEmit
+npx expo export --platform all --max-workers 2
 ```
 
-For Google Sign-In or native dev debugging outside Expo Go, build a development client (`--profile development`).
+## App Size & Bundle Optimizations
 
----
+- Direct `@expo/vector-icons/Ionicons` subpath imports so unused vector icon font sets are excluded from the app bundle.
+- `EXPO_ROUTER_DISABLE_NATIVE_TABS_MD=1` enabled in `metro.config.js` and `eas.json` to strip unused Android `NativeTabs` Material Symbols fonts (`expo-symbols`).
+- Pruned unused template assets and removed unused native/UI packages (`expo-image`, `expo-device`, `expo-web-browser`, `expo-status-bar`, `@expo/ui`, `expo-glass-effect`, `expo-symbols`).
 
-## Additional Documentation
+## Production Build
 
-- [Setup Guide](documents/SETUP.md)
-- [Testing & Deployment](documents/TESTING_AND_DEPLOYMENT.md)
-- [Contributing Guidelines](documents/CONTRIBUTING.md)
-- [License](LICENSE) — MIT License
+This project is configured for Expo Application Services (EAS) cloud builds (`eas.json`).
+
+To generate an Android APK:
+
+```bash
+eas build --platform android --profile production
+```
+
+To generate an iOS IPA (requires an Apple Developer account):
+
+```bash
+eas build --platform ios --profile production
+```
+
+## Tech Stack
+
+- **Expo SDK 57** & **React Native**
+- **Expo Router** (typed routes + React Compiler)
+- **Expo SQLite** (local on-device database, schema v7)
+- **React Native SVG** & **React Native Reanimated** (animated attendance ring)
+- **Expo File System** & **Expo Sharing** (durable CSV generation and sharing)
+- **TypeScript** & **Jest** (`jest-expo`)
+
+## License
+
+This project is open-source and available under the MIT License.

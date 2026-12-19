@@ -1,5 +1,5 @@
 /**
- * The 75 Project — CSV Export Service (v3)
+ * The 75 Project — CSV Export Service
  * Queries SQLite state, generates CSV output, and writes/shares the .csv file across platforms.
  */
 
@@ -11,8 +11,9 @@ import type { SQLiteDatabase } from 'expo-sqlite';
 import {
   loadAttendanceReport,
   type SubjectClassEntry,
-} from '@/lib/database/calculations';
+} from '@/database/calculations';
 import {
+  getAllPeriodTimingTemplates,
   getAllPeriodTimings,
   getAllSlots,
   getAllSubjects,
@@ -20,8 +21,9 @@ import {
   getExceptionsBetween,
   getManualAdjustments,
   getPreferences,
+  getSubjectAliases,
   type Subject,
-} from '@/lib/database/queries';
+} from '@/database/queries';
 import { formatDate } from '@/utils/dateHelpers';
 import {
   buildEntireDataCsv,
@@ -41,12 +43,13 @@ export type CsvExportKind = 'subjects' | 'entire' | 'subject';
 
 function flattenAttendanceLog(
   subjects: Subject[],
-  historyBySubject: Record<string, SubjectClassEntry[]>
+  historyBySubject: Record<number, SubjectClassEntry[]>
 ): AttendanceLogCsvRow[] {
   const subjectById = new Map(subjects.map((s) => [s.id, s]));
   const rows: AttendanceLogCsvRow[] = [];
 
-  for (const [subjectId, entries] of Object.entries(historyBySubject)) {
+  for (const [subjectIdStr, entries] of Object.entries(historyBySubject)) {
+    const subjectId = Number(subjectIdStr);
     const subject = subjectById.get(subjectId);
     const subjectName = subject?.name ?? `Subject ${subjectId}`;
     const subjectType = subject?.type;
@@ -60,6 +63,7 @@ function flattenAttendanceLog(
     }
   }
 
+  // Group by subject name alphabetically, then newest date first, then period ascending
   rows.sort((a, b) => {
     const nameCmp = a.subjectName.localeCompare(b.subjectName);
     if (nameCmp !== 0) return nameCmp;
@@ -70,21 +74,36 @@ function flattenAttendanceLog(
   return rows;
 }
 
+/**
+ * Loads all database records and computed subject stats/history into a single export snapshot.
+ */
 export async function loadFullAppDataSnapshot(
   db: SQLiteDatabase
 ): Promise<FullAppDataSnapshot> {
   const today = formatDate(new Date());
-  const [preferences, subjects, periodTimings, slots, examPeriods, exceptions, manualAdjustments, report] =
-    await Promise.all([
-      getPreferences(db),
-      getAllSubjects(db),
-      getAllPeriodTimings(db),
-      getAllSlots(db),
-      getExamPeriods(db),
-      getExceptionsBetween(db, '0000-01-01', '9999-12-31'),
-      getManualAdjustments(db),
-      loadAttendanceReport(db),
-    ]);
+  const [
+    preferences,
+    subjects,
+    periodTimings,
+    periodTimingTemplates,
+    subjectAliases,
+    slots,
+    examPeriods,
+    exceptions,
+    manualAdjustments,
+    report,
+  ] = await Promise.all([
+    getPreferences(db),
+    getAllSubjects(db),
+    getAllPeriodTimings(db),
+    getAllPeriodTimingTemplates(db),
+    getSubjectAliases(db),
+    getAllSlots(db),
+    getExamPeriods(db),
+    getExceptionsBetween(db, '0000-01-01', '9999-12-31'),
+    getManualAdjustments(db),
+    loadAttendanceReport(db),
+  ]);
 
   const attendanceLog = flattenAttendanceLog(subjects, report.historyBySubject);
 
@@ -94,6 +113,8 @@ export async function loadFullAppDataSnapshot(
     subjects,
     subjectStats: report.subjectResults,
     periodTimings,
+    periodTimingTemplates,
+    subjectAliases,
     slots,
     examPeriods,
     exceptions,
@@ -147,6 +168,9 @@ async function saveAndShareCsv(
   return { filename, uri: file.uri, shared: true };
 }
 
+/**
+ * Exports current attendance stats and complete class logs for all subjects as a CSV file.
+ */
 export async function exportSubjectsSummaryCsv(
   db: SQLiteDatabase
 ): Promise<CsvExportResult> {
@@ -180,9 +204,12 @@ export async function exportSubjectsSummaryCsv(
   );
 }
 
+/**
+ * Exports a single subject's summary metrics and complete class attendance log as a CSV file.
+ */
 export async function exportSingleSubjectCsv(
   db: SQLiteDatabase,
-  subjectId: string
+  subjectId: number
 ): Promise<CsvExportResult> {
   const today = formatDate(new Date());
   const [subjects, report, allSubjectAdjustments] = await Promise.all([
@@ -203,11 +230,10 @@ export async function exportSingleSubjectCsv(
         (a) => a.date >= report.effectiveStart && a.date <= report.effectiveEnd
       )
     : [];
-  const safeSlug =
-    subject.name
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-|-$/g, '') || `subject-${subjectId}`;
+  const safeSlug = subject.name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '') || `subject-${subjectId}`;
 
   const csv = buildSingleSubjectCsv(subject, stat, entries, eligibleAdjustments);
   return saveAndShareCsv(
@@ -217,6 +243,9 @@ export async function exportSingleSubjectCsv(
   );
 }
 
+/**
+ * Exports the entire database state and class history as a structured CSV file and opens the share sheet.
+ */
 export async function exportEntireDataCsv(
   db: SQLiteDatabase
 ): Promise<CsvExportResult> {
@@ -242,15 +271,18 @@ export async function exportEntireDataCsv(
   );
 }
 
+/**
+ * Runs the requested CSV export with haptics and user-facing alerts if sharing is unavailable or empty.
+ */
 export async function runCsvExportWithFeedback(
   db: SQLiteDatabase,
   kind: CsvExportKind,
-  subjectId?: string
+  subjectId?: number
 ): Promise<void> {
   try {
     let result: CsvExportResult;
     if (kind === 'subject') {
-      if (!subjectId) throw new Error('Missing subject ID for export.');
+      if (subjectId == null) throw new Error('Missing subject ID for export.');
       result = await exportSingleSubjectCsv(db, subjectId);
     } else if (kind === 'subjects') {
       result = await exportSubjectsSummaryCsv(db);

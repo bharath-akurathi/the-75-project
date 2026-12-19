@@ -18,7 +18,7 @@ interface EmptyStateProps {
 export function EmptyState({ icon, title, subtitle }: EmptyStateProps) {
   return (
     <View style={styles.container}>
-      <Ionicons name={icon} size={56} color={Colors.dark.textMuted} />
+      <Ionicons name={icon} size={42} color={Colors.brand} />
       <Text style={styles.title}>{title}</Text>
       {subtitle && <Text style={styles.subtitle}>{subtitle}</Text>}
     </View>
@@ -33,14 +33,16 @@ const styles = StyleSheet.create({
     paddingHorizontal: Spacing['2xl'],
   },
   title: {
-    fontSize: Typography.size.md,
+    fontSize: Typography.size.xl,
+    letterSpacing: -0.7,
     fontWeight: Typography.weight.semibold,
-    color: Colors.dark.textSecondary,
+    color: Colors.dark.text,
     marginTop: Spacing.base,
     textAlign: 'center',
   },
   subtitle: {
-    fontSize: Typography.size.sm,
+    fontSize: Typography.size.base,
+    lineHeight: 22,
     color: Colors.dark.textMuted,
     marginTop: Spacing.sm,
     textAlign: 'center',

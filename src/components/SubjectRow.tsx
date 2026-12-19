@@ -1,18 +1,17 @@
 /**
- * The 75 Project — Subject Row Component
- * Displays a subject's attendance bar, 2-decimal percentage, and safe-skip/recovery count
+ * The 75 Project — Subject attendance card for Insights
  */
 
 import React from 'react';
-import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
+import { View, Text, StyleSheet, TouchableOpacity } from 'react-native';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import {
   formatAttendancePercentage,
   isAttendanceEligible,
-} from '@/lib/database/calculations';
+} from '@/database/calculations';
 import { Colors } from '@/theme/colors';
 import { Typography } from '@/theme/typography';
-import { Spacing, BorderRadius } from '@/theme/spacing';
+import { Spacing } from '@/theme/spacing';
 
 interface SubjectRowProps {
   subjectName: string;
@@ -33,162 +32,131 @@ export function SubjectRow({
   attended,
   onPress,
 }: SubjectRowProps) {
-  const isZeroHeld = held <= 0;
-  const isEligible = isAttendanceEligible(attended, held);
-
-  const getColor = () => {
-    if (isZeroHeld) return Colors.dark.textMuted;
-    if (!isEligible) return Colors.danger;
-    if (percentage >= 85) return Colors.success;
-    return Colors.amber;
-  };
-
-  const color = getColor();
-  const barWidth = isZeroHeld ? 0 : Math.min(100, Math.max(0, percentage));
-  const isInDanger = held > 0 && !isEligible;
-  const isSafe = held > 0 && isEligible && safeBunks > 0;
+  const hasClasses = held > 0;
+  const eligible = isAttendanceEligible(attended, held);
+  const color = !eligible ? Colors.danger : percentage >= 85 ? Colors.success : Colors.amber;
+  const barWidth = Math.min(100, Math.max(0, percentage));
   const percentageLabel = formatAttendancePercentage(attended, held);
+  const status = !eligible
+    ? { icon: 'warning' as const, text: `Need ${classesNeeded} more`, color: Colors.danger, bg: Colors.dangerBg }
+    : safeBunks > 0
+      ? { icon: 'shield-checkmark' as const, text: `Can skip ${safeBunks}`, color: Colors.success, bg: Colors.successBg }
+      : { icon: 'alert-circle' as const, text: 'No skips left', color: Colors.amber, bg: Colors.warningBg };
 
   const content = (
     <>
       <View style={styles.header}>
-        <Text style={styles.subjectName} numberOfLines={1}>
-          {subjectName}
-        </Text>
-        <View style={styles.percentageContainer}>
-          <Text style={[isZeroHeld ? styles.zeroPercentage : styles.percentage, { color }]}>
-            {percentageLabel}
-          </Text>
-          {onPress && (
-            <Ionicons name="chevron-forward" size={16} color={Colors.dark.textMuted} />
-          )}
+        <View style={styles.title}>
+          <Text style={styles.subjectName} numberOfLines={2}>{subjectName}</Text>
+          {!hasClasses && <Text style={styles.caption}>{percentageLabel}</Text>}
         </View>
+        {hasClasses && <Text style={[styles.percentage, { color }]}>{percentageLabel}</Text>}
+        {onPress && <Ionicons name="chevron-forward" size={16} color={Colors.dark.textSecondary} />}
       </View>
 
-      <View style={styles.barContainer}>
-        <View style={[styles.barFill, { width: `${barWidth}%`, backgroundColor: color }]} />
-        <View style={styles.thresholdLine} />
-      </View>
-
-      <View style={styles.statsRow}>
-        <Text style={styles.statsText}>
-          {attended}/{held} attended
-        </Text>
-        <View style={styles.bunkInfo}>
-          {isZeroHeld ? (
-            <Text style={[styles.bunkText, { color: Colors.dark.textMuted }]}>
-              No classes held
-            </Text>
-          ) : isSafe ? (
-            <>
-              <Ionicons name="shield-checkmark" size={13} color={Colors.success} />
-              <Text style={[styles.bunkText, { color: Colors.success }]}>
-                Can skip {safeBunks}
-              </Text>
-            </>
-          ) : isInDanger ? (
-            <>
-              <Ionicons name="warning" size={13} color={Colors.danger} />
-              <Text style={[styles.bunkText, { color: Colors.danger }]}>
-                Need {classesNeeded} more
-              </Text>
-            </>
-          ) : (
-            <>
-              <Ionicons name="alert-circle" size={13} color={Colors.amber} />
-              <Text style={[styles.bunkText, { color: Colors.amber }]}>
-                At the edge
-              </Text>
-            </>
-          )}
-        </View>
-      </View>
+      {hasClasses && (
+        <>
+          <View style={styles.track}>
+            <View style={[styles.fill, { width: `${barWidth}%`, backgroundColor: color }]} />
+            <View style={styles.threshold} />
+          </View>
+          <View style={styles.stats}>
+            <Text style={styles.caption}>{attended}/{held} attended</Text>
+            <View style={[styles.badge, { backgroundColor: status.bg }]}>
+              <Ionicons name={status.icon} size={14} color={status.color} />
+              <Text style={[styles.badgeText, { color: status.color }]}>{status.text}</Text>
+            </View>
+          </View>
+        </>
+      )}
     </>
   );
 
   if (onPress) {
     return (
-      <TouchableOpacity style={styles.container} onPress={onPress} activeOpacity={0.75}>
+      <TouchableOpacity accessibilityRole="button" style={styles.card} onPress={onPress} activeOpacity={0.75}>
         {content}
       </TouchableOpacity>
     );
   }
 
-  return <View style={styles.container}>{content}</View>;
+  return <View style={styles.card}>{content}</View>;
 }
 
 const styles = StyleSheet.create({
-  container: {
+  card: {
     backgroundColor: Colors.dark.bgCard,
-    borderRadius: BorderRadius.lg,
-    padding: Spacing.base,
-    marginBottom: Spacing.md,
-    borderWidth: 1,
     borderColor: Colors.dark.border,
+    borderWidth: 1,
+    borderRadius: 22,
+    padding: Spacing.base,
+    marginTop: Spacing.md,
+    gap: Spacing.md,
   },
   header: {
     flexDirection: 'row',
-    justifyContent: 'space-between',
     alignItems: 'center',
-    marginBottom: Spacing.sm,
+    gap: Spacing.xs,
+  },
+  title: {
+    flex: 1,
+    gap: Spacing.xs,
+    marginRight: Spacing.xs,
   },
   subjectName: {
-    fontSize: Typography.size.base,
-    fontWeight: Typography.weight.semibold,
+    fontSize: Typography.size.md,
+    fontWeight: Typography.weight.bold,
+    letterSpacing: -0.3,
     color: Colors.dark.text,
-    flex: 1,
-    marginRight: Spacing.sm,
-  },
-  percentageContainer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
   },
   percentage: {
     fontSize: Typography.size.lg,
     fontWeight: Typography.weight.bold,
+    fontVariant: ['tabular-nums'],
+    letterSpacing: -0.5,
   },
-  zeroPercentage: {
-    fontSize: Typography.size.xs,
-    fontWeight: Typography.weight.semibold,
-  },
-  barContainer: {
+  track: {
     height: 6,
     backgroundColor: Colors.dark.border,
     borderRadius: 3,
-    marginBottom: Spacing.sm,
-    overflow: 'visible',
-    position: 'relative',
   },
-  barFill: {
+  fill: {
     height: '100%',
     borderRadius: 3,
   },
-  thresholdLine: {
+  threshold: {
     position: 'absolute',
     left: '75%',
     top: -3,
     bottom: -3,
-    width: 1.5,
+    width: 2,
+    marginLeft: -1,
     backgroundColor: Colors.dark.textMuted,
     borderRadius: 1,
   },
-  statsRow: {
+  stats: {
+    flexWrap: 'wrap',
+    gap: Spacing.sm,
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
   },
-  statsText: {
-    fontSize: Typography.size.xs,
-    color: Colors.dark.textMuted,
+  caption: {
+    fontSize: Typography.size.sm,
+    color: Colors.dark.textSecondary,
   },
-  bunkInfo: {
+  badge: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 4,
+    gap: Spacing.xs,
+    maxWidth: '100%',
+    borderRadius: 24,
+    paddingHorizontal: 10,
+    paddingVertical: Spacing.xs,
   },
-  bunkText: {
+  badgeText: {
+    flexShrink: 1,
     fontSize: Typography.size.xs,
-    fontWeight: Typography.weight.medium,
+    fontWeight: Typography.weight.semibold,
   },
 });

@@ -10,21 +10,21 @@ import {
   Alert,
 } from 'react-native';
 import { useSQLiteContext } from 'expo-sqlite';
-import { useRouter, useFocusEffect } from 'expo-router';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import { useRouter, useFocusEffect } from 'expo-router';
 import Ionicons from '@expo/vector-icons/Ionicons';
 import * as Haptics from 'expo-haptics';
 import DateTimePicker from '@react-native-community/datetimepicker';
 import { Colors } from '@/theme/colors';
 import { Typography } from '@/theme/typography';
 import { Spacing, BorderRadius } from '@/theme/spacing';
-import { getExamPeriods, addExamPeriod, deleteExamPeriod, type ExamPeriod } from '@/lib/database/queries';
+import { getExamPeriods, addExamPeriod, deleteExamPeriod, type ExamPeriod } from '@/database/queries';
 import { formatDate, parseDate, formatDateDisplay } from '@/utils/dateHelpers';
 
 export default function ManageExamsScreen() {
   const router = useRouter();
-  const db = useSQLiteContext();
   const insets = useSafeAreaInsets();
+  const db = useSQLiteContext();
   const [exams, setExams] = useState<ExamPeriod[]>([]);
   
   const [name, setName] = useState('');
@@ -59,7 +59,7 @@ export default function ManageExamsScreen() {
     await loadExams();
   };
 
-  const handleDelete = async (id: string) => {
+  const handleDelete = async (id: number) => {
     await deleteExamPeriod(db, id);
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
     await loadExams();
@@ -69,15 +69,21 @@ export default function ManageExamsScreen() {
     <View style={styles.container}>
       {/* Header */}
       <View style={[styles.header, { paddingTop: Math.max(insets.top, 20) + Spacing.sm }]}>
-        <TouchableOpacity onPress={() => router.back()} style={styles.backButton}>
+        <TouchableOpacity accessibilityLabel="Back" accessibilityRole="button" onPress={() => router.back()} style={styles.backButton}>
           <Ionicons name="arrow-back" size={24} color={Colors.dark.text} />
         </TouchableOpacity>
-        <Text style={styles.headerTitle}>Exam Modes</Text>
+        <Text style={styles.headerTitle}>Exam periods</Text>
       </View>
 
-      <ScrollView style={styles.content} contentContainerStyle={styles.contentInner}>
+      <ScrollView
+        style={styles.content}
+        contentContainerStyle={[
+          styles.contentInner,
+          { paddingBottom: Spacing['3xl'] + insets.bottom },
+        ]}
+      >
         <Text style={styles.description}>
-          During an exam phase, attendance tracking is paused so you can focus on studying.
+          Scheduled classes are paused during these dates.
         </Text>
 
         {/* Add New Exam */}
@@ -162,7 +168,7 @@ export default function ManageExamsScreen() {
                 </Text>
               </View>
               <TouchableOpacity onPress={() => handleDelete(exam.id)} hitSlop={8}>
-                <Ionicons name="trash-outline" size={20} color={Colors.rose} />
+                <Ionicons name="trash-outline" size={20} color={Colors.brand} />
               </TouchableOpacity>
             </View>
           ))
@@ -180,18 +186,19 @@ const styles = StyleSheet.create({
   header: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingTop: 60,
     paddingBottom: Spacing.base,
     paddingHorizontal: Spacing.xl,
-    backgroundColor: Colors.dark.bgElevated,
-    borderBottomWidth: 1,
-    borderBottomColor: Colors.dark.border,
+    backgroundColor: Colors.dark.bg,
   },
   backButton: {
     marginRight: Spacing.md,
+    width: 44, height: 44, borderRadius: 22,
+    backgroundColor: Colors.dark.bgCard, alignItems: 'center', justifyContent: 'center',
   },
   headerTitle: {
-    fontSize: Typography.size.lg,
+    flexShrink: 1,
+    letterSpacing: -0.8,
+    fontSize: Typography.size.xl,
     fontWeight: Typography.weight.bold,
     color: Colors.dark.text,
   },
