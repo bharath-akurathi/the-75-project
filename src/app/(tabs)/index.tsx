@@ -137,8 +137,10 @@ export default function TodayScreen() {
   };
 
   const getStatus = (slot: TimetableSlotWithSubject): PeriodStatus => {
-    const exception = exceptions.find(
-      e => e.period_num === slot.period_num && e.subject_id === slot.subject_id
+    const exception = exceptions.find((e) =>
+      e.class_id && slot.class_id
+        ? e.class_id === slot.class_id
+        : e.period_num === slot.period_num && e.subject_id === slot.subject_id
     );
     if (exception) return exception.status as PeriodStatus;
     return 'present';
@@ -149,7 +151,18 @@ export default function TodayScreen() {
     const writeDate = loadedDateStr;
     try {
       if (newStatus === 'present') {
-        await removeException(db, writeDate, slot.period_num, slot.subject_id);
+        if (slot.class_id) {
+          await removeException(db, writeDate, slot.period_num, slot.subject_id, slot.class_id);
+        } else {
+          await removeException(db, writeDate, slot.period_num, slot.subject_id);
+        }
+      } else if (slot.class_id) {
+        await setException(db, writeDate, slot.period_num, slot.subject_id, newStatus, {
+          classId: slot.class_id,
+          startMinute: slot.start_minute ?? null,
+          endMinute: slot.end_minute ?? null,
+          units: slot.attendance_units ?? 1,
+        });
       } else {
         await setException(db, writeDate, slot.period_num, slot.subject_id, newStatus);
       }
@@ -296,20 +309,29 @@ export default function TodayScreen() {
             />
           </View>
         ) : (
-          slots.map((slot) => (
-            <PeriodCard
-              key={`${slot.id}-${slot.period_num}`}
-              periodNum={slot.period_num}
-              endPeriodNum={slot.end_period_num}
-              subjectName={slot.subject_name}
-              subjectType={slot.subject_type}
-              startTime={slot.start_time}
-              endTime={slot.end_time}
-              status={getStatus(slot)}
-              disabled={!isDateSynced || isOutsideWindow}
-              onStatusChange={(status) => handleStatusChange(slot, status)}
-            />
-          ))
+          slots.map((slot, idx) => {
+            const hasClockTimes =
+              slot.start_minute !== null &&
+              slot.start_minute !== undefined &&
+              slot.end_minute !== null &&
+              slot.end_minute !== undefined;
+            const displayPeriodNum =
+              hasClockTimes || slot.period_num <= 0 ? idx + 1 : slot.period_num;
+            return (
+              <PeriodCard
+                key={`${slot.id}-${slot.class_id || slot.period_num}`}
+                periodNum={displayPeriodNum}
+                endPeriodNum={hasClockTimes ? null : slot.end_period_num}
+                subjectName={slot.subject_name}
+                subjectType={slot.subject_type}
+                startTime={slot.start_time}
+                endTime={slot.end_time}
+                status={getStatus(slot)}
+                disabled={!isDateSynced || isOutsideWindow}
+                onStatusChange={(status) => handleStatusChange(slot, status)}
+              />
+            );
+          })
         )}
       </ScrollView>
     </View>

@@ -504,10 +504,10 @@ describe('A1-A5 Attendance Regression Suite (real SQLite)', () => {
 
       jest.restoreAllMocks();
 
-      // Retry succeeds, reaches user_version=5, repairs missing columns, deduplicates active slots, and keeps single exam
+      // Retry succeeds, reaches user_version=6, repairs missing columns, deduplicates active slots, and keeps single exam
       await migrateDatabase(db);
       await migrateDatabase(db); // Idempotent re-run
-      expect((await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version;'))?.user_version).toBe(5);
+      expect((await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version;'))?.user_version).toBe(6);
       expect(await db.getAllAsync('SELECT * FROM ExamPeriods;')).toHaveLength(1);
       expect(await db.getAllAsync('SELECT * FROM TimetableSlots;')).toHaveLength(1);
       expect(await db.getAllAsync('SELECT * FROM Subjects;')).toEqual([
@@ -580,7 +580,7 @@ describe('A1-A5 Attendance Regression Suite (real SQLite)', () => {
       `);
 
       await migrateDatabase(db);
-      expect((await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version;'))?.user_version).toBe(5);
+      expect((await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version;'))?.user_version).toBe(6);
 
       const slots = await getAllSlots(db);
       // Duplicate Subject C on Mon P2 deduplicated to 1; conflicting Subject A and Subject B on Mon P1 both preserved

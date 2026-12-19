@@ -26,6 +26,10 @@ import {
   setSemesterStart as setSemesterStartDB,
   getAllSubjects,
   getActiveSlots,
+  getAllSlots,
+  getAllPeriodTimingTemplates,
+  getSubjectAliases,
+  getExceptionsBetween,
   addSlot,
   deleteSlotWholeSemester,
   deleteSlotProspective,
@@ -36,8 +40,17 @@ import {
   setSemesterEnd as setSemesterEndDB,
 } from '@/database/queries';
 import type { Subject, TimetableSlotWithSubject, UserPreferences } from '@/database/queries';
-import { JsonPasteModal } from '@/components/JsonPasteModal';
-import { validateTimetableJson } from '@/utils/jsonValidator';
+import { JsonPasteModal, type PlannedImportSubmit } from '@/components/JsonPasteModal';
+import { ImportReviewModal } from '@/components/ImportReviewModal';
+import {
+  planTimetableImport,
+  revalidateAndApplyTimetableImport,
+  type ImportPlan,
+  type ReconcileMarksMode,
+  type SubjectResolutionChoice,
+} from '@/services/timetableImport';
+import type { ValidWeekday } from '@/utils/timeHelpers';
+import { validateTimetableJson, type ValidatedTimetableData } from '@/utils/jsonValidator';
 import { formatDate, formatDateDisplay, parseDate } from '@/utils/dateHelpers';
 import { runCsvExportWithFeedback } from '@/utils/exportService';
 import { useSetOnboarding } from '@/hooks/useOnboarding';
@@ -55,6 +68,15 @@ export default function SettingsScreen() {
   const [subjects, setSubjects] = useState<Subject[]>([]);
   const [slots, setSlots] = useState<TimetableSlotWithSubject[]>([]);
   const [showJsonModal, setShowJsonModal] = useState(false);
+  const [importDraft, setImportDraft] = useState<{
+    data: ValidatedTimetableData;
+    submit: PlannedImportSubmit;
+    resolvedSubjectsMap: Record<string, SubjectResolutionChoice>;
+    resolvedMeetingsMap: Record<number, number | 'new'>;
+    confirmedFreeDays: ValidWeekday[];
+    reconcileMarksMode?: ReconcileMarksMode;
+    plan: ImportPlan;
+  } | null>(null);
   const [showDatePicker, setShowDatePicker] = useState(false);
   const router = useRouter();
   const insets = useSafeAreaInsets();
@@ -325,6 +347,170 @@ export default function SettingsScreen() {
     }
   };
 
+  const buildImportPlanForDraft = async (
+    data: ValidatedTimetableData,
+    submit: PlannedImportSubmit,
+    resolvedSubjectsMap: Record<string, SubjectResolutionChoice>,
+    resolvedMeetingsMap: Record<number, number | 'new'>,
+    confirmedFreeDays: ValidWeekday[],
+    reconcileMarksMode?: ReconcileMarksMode
+  ): Promise<ImportPlan> => {
+    const [allSubjs, aliases, allSlots, timings, exceptions] = await Promise.all([
+      getAllSubjects(db),
+      getSubjectAliases(db),
+      getAllSlots(db),
+      getAllPeriodTimingTemplates(db),
+      getExceptionsBetween(db, '1900-01-01', '2999-12-31'),
+    ]);
+
+    return planTimetableImport({
+      data,
+      mode: submit.mode,
+      scope: {
+        type: submit.effectiveFrom ? 'from_date' : 'whole_semester',
+        effectiveFrom: submit.effectiveFrom,
+        effectiveTo: null,
+      },
+      supersedeFuture: submit.supersedeFuture,
+      existingSubjects: allSubjs,
+      existingAliases: aliases,
+      existingSlots: allSlots,
+      periodTimings: timings,
+      exceptions,
+      resolvedSubjectsMap,
+      resolvedMeetingsMap,
+      confirmedFreeDays,
+      reconcileMarksMode,
+    });
+  };
+
+  const handlePlannedImportSubmit = async (submit: PlannedImportSubmit) => {
+    const result = validateTimetableJson(submit.jsonText);
+    if (!result.valid || !result.data) {
+      Alert.alert('Invalid JSON', result.error || 'Unknown error');
+      return;
+    }
+
+    const plan = await buildImportPlanForDraft(result.data, submit, {}, {}, []);
+    setShowJsonModal(false);
+    setImportDraft({
+      data: result.data,
+      submit,
+      resolvedSubjectsMap: {},
+      resolvedMeetingsMap: {},
+      confirmedFreeDays: [],
+      reconcileMarksMode: undefined,
+      plan,
+    });
+  };
+
+  const handleResolveDraftSubject = async (
+    normalizedKey: string,
+    choice: SubjectResolutionChoice
+  ) => {
+    if (!importDraft) return;
+    const nextMap = { ...importDraft.resolvedSubjectsMap, [normalizedKey]: choice };
+    const nextPlan = await buildImportPlanForDraft(
+      importDraft.data,
+      importDraft.submit,
+      nextMap,
+      importDraft.resolvedMeetingsMap,
+      importDraft.confirmedFreeDays,
+      importDraft.reconcileMarksMode
+    );
+    setImportDraft({ ...importDraft, resolvedSubjectsMap: nextMap, plan: nextPlan });
+  };
+
+  const handleResolveDraftMeeting = async (
+    incomingIndex: number,
+    targetSlotId: number | 'new'
+  ) => {
+    if (!importDraft) return;
+    const nextMap = { ...importDraft.resolvedMeetingsMap, [incomingIndex]: targetSlotId };
+    const nextPlan = await buildImportPlanForDraft(
+      importDraft.data,
+      importDraft.submit,
+      importDraft.resolvedSubjectsMap,
+      nextMap,
+      importDraft.confirmedFreeDays,
+      importDraft.reconcileMarksMode
+    );
+    setImportDraft({ ...importDraft, resolvedMeetingsMap: nextMap, plan: nextPlan });
+  };
+
+  const handleConfirmDraftFreeDay = async (day: ValidWeekday) => {
+    if (!importDraft) return;
+    const nextDays = importDraft.confirmedFreeDays.includes(day)
+      ? importDraft.confirmedFreeDays
+      : [...importDraft.confirmedFreeDays, day];
+    const nextPlan = await buildImportPlanForDraft(
+      importDraft.data,
+      importDraft.submit,
+      importDraft.resolvedSubjectsMap,
+      importDraft.resolvedMeetingsMap,
+      nextDays,
+      importDraft.reconcileMarksMode
+    );
+    setImportDraft({ ...importDraft, confirmedFreeDays: nextDays, plan: nextPlan });
+  };
+
+  const handleSelectReconcileMarks = async (mode: ReconcileMarksMode) => {
+    if (!importDraft) return;
+    const nextPlan = await buildImportPlanForDraft(
+      importDraft.data,
+      importDraft.submit,
+      importDraft.resolvedSubjectsMap,
+      importDraft.resolvedMeetingsMap,
+      importDraft.confirmedFreeDays,
+      mode
+    );
+    setImportDraft({ ...importDraft, reconcileMarksMode: mode, plan: nextPlan });
+  };
+
+  const handleSwitchDraftToMerge = async () => {
+    if (!importDraft) return;
+    const nextSubmit: PlannedImportSubmit = { ...importDraft.submit, mode: 'merge' };
+    const nextPlan = await buildImportPlanForDraft(
+      importDraft.data,
+      nextSubmit,
+      importDraft.resolvedSubjectsMap,
+      importDraft.resolvedMeetingsMap,
+      importDraft.confirmedFreeDays,
+      importDraft.reconcileMarksMode
+    );
+    setImportDraft({ ...importDraft, submit: nextSubmit, plan: nextPlan });
+  };
+
+  const handleConfirmImportPlan = async () => {
+    if (!importDraft) return;
+    try {
+      const res = await revalidateAndApplyTimetableImport(db, {
+        data: importDraft.data,
+        mode: importDraft.submit.mode,
+        scope: {
+          type: importDraft.submit.effectiveFrom ? 'from_date' : 'whole_semester',
+          effectiveFrom: importDraft.submit.effectiveFrom,
+          effectiveTo: null,
+        },
+        supersedeFuture: importDraft.submit.supersedeFuture,
+        resolvedSubjectsMap: importDraft.resolvedSubjectsMap,
+        resolvedMeetingsMap: importDraft.resolvedMeetingsMap,
+        confirmedFreeDays: importDraft.confirmedFreeDays,
+        reconcileMarksMode: importDraft.reconcileMarksMode,
+      });
+      setImportDraft(null);
+      setShowSchedule(true);
+      await loadData();
+      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      Alert.alert(
+        'Timetable Updated',
+        `Kept ${res.keptSessions}, added ${res.addedSessions}, moved ${res.movedSessions}, retired ${res.retiredSessions}.`
+      );
+    } catch (err) {
+      Alert.alert('Import Failed', err instanceof Error ? err.message : 'Unable to save plan.');
+    }
+  };
+
   const handleExportCsv = async (kind: 'subjects' | 'entire') => {
     if (exportingKind) return;
     setExportingKind(kind);
@@ -510,6 +696,34 @@ export default function SettingsScreen() {
 
         {/* Timetable */}
         <Text style={styles.sectionLabel}>TIMETABLE ({slots.length} slots)</Text>
+
+        <TouchableOpacity
+          style={styles.settingCard}
+          onPress={() => router.push('/manage-timings')}
+        >
+          <View style={styles.settingInfo}>
+            <Ionicons name="time-outline" size={20} color={Colors.amber} />
+            <View style={styles.settingTextContainer}>
+              <Text style={styles.settingTitle}>Period Timings & Shift All</Text>
+              <Text style={styles.settingSubtitle}>Edit period clock times, templates & bulk shifts</Text>
+            </View>
+          </View>
+          <Ionicons name="chevron-forward" size={18} color={Colors.dark.textMuted} />
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          style={styles.settingCard}
+          onPress={() => router.push('/manage-schedule')}
+        >
+          <View style={styles.settingInfo}>
+            <Ionicons name="grid-outline" size={20} color={Colors.amber} />
+            <View style={styles.settingTextContainer}>
+              <Text style={styles.settingTitle}>Weekly Schedule</Text>
+              <Text style={styles.settingSubtitle}>Add, move, edit times, resolve overlaps & view history</Text>
+            </View>
+          </View>
+          <Ionicons name="chevron-forward" size={18} color={Colors.dark.textMuted} />
+        </TouchableOpacity>
 
         <View style={styles.scopeRow}>
           <Text style={styles.scopeLabel}>Apply changes to</Text>
@@ -737,6 +951,23 @@ export default function SettingsScreen() {
         visible={showJsonModal}
         onClose={() => setShowJsonModal(false)}
         onImport={handleJsonImport}
+        allowReplace
+        semesterStart={prefs?.semester_start}
+        semesterEnd={prefs?.semester_end}
+        laterPlannedCount={slots.filter((s) => s.effective_from && s.effective_from > formatDate(new Date())).length}
+        onImportPlanned={(payload) => void handlePlannedImportSubmit(payload)}
+      />
+
+      <ImportReviewModal
+        visible={importDraft !== null}
+        plan={importDraft?.plan ?? null}
+        onResolveSubject={(k, c) => void handleResolveDraftSubject(k, c)}
+        onResolveMeeting={(idx, t) => void handleResolveDraftMeeting(idx, t)}
+        onConfirmFreeDay={(d) => void handleConfirmDraftFreeDay(d)}
+        onSelectReconcileMarks={(m) => void handleSelectReconcileMarks(m)}
+        onSwitchToMerge={() => void handleSwitchDraftToMerge()}
+        onConfirm={() => void handleConfirmImportPlan()}
+        onCancel={() => setImportDraft(null)}
       />
     </View>
   );

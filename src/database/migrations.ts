@@ -1,10 +1,18 @@
 /**
  * The 75 Project — Database Migrations
- * Called from SQLiteProvider onInit
+ * Incremental transactional migrations through Schema v6.
  */
 
 import type { SQLiteDatabase } from 'expo-sqlite';
 import { CREATE_TABLES_SQL, SEED_PREFERENCES_SQL } from './schema';
+import {
+  generateClassId,
+  parseClockTimeToMinutes,
+  parseLocalIsoDate,
+  validateTimeInterval,
+} from '../utils/timeHelpers';
+
+const JS_DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
 const REQUIRED_USER_PREF_COLUMNS = [
   'calculation_mode',
@@ -22,7 +30,7 @@ const REQUIRED_SUBJECT_COLUMNS = [
   'manual_attended_offset',
 ];
 
-const REQUIRED_TIMETABLE_SLOT_COLUMNS = [
+const REQUIRED_TIMETABLE_SLOT_COLUMNS_V5 = [
   'day_of_week',
   'period_num',
   'end_period_num',
@@ -30,6 +38,27 @@ const REQUIRED_TIMETABLE_SLOT_COLUMNS = [
   'effective_from',
   'effective_to',
   'needs_resolution',
+];
+
+const REQUIRED_TIMETABLE_SLOT_COLUMNS_V6 = [
+  ...REQUIRED_TIMETABLE_SLOT_COLUMNS_V5,
+  'class_id',
+  'start_minute',
+  'end_minute',
+  'attendance_units',
+  'created_at',
+  'updated_at',
+];
+
+const REQUIRED_DAILY_EXCEPTION_COLUMNS_V6 = [
+  'date',
+  'period_num',
+  'class_id',
+  'subject_id',
+  'start_minute',
+  'end_minute',
+  'units',
+  'status',
 ];
 
 async function reconcileActiveSlotsBeforeIndexing(db: SQLiteDatabase): Promise<void> {
@@ -115,24 +144,19 @@ async function assertRequiredColumns(
 }
 
 export async function migrateDatabase(db: SQLiteDatabase): Promise<void> {
-  // Enable WAL mode for better performance
   await db.execAsync('PRAGMA journal_mode = WAL;');
-
-  // Enable foreign keys
   await db.execAsync('PRAGMA foreign_keys = ON;');
 
-  // Create missing base tables (avoid creating new unique indexes until V4 deduplication runs)
-  const baseTablesSql = CREATE_TABLES_SQL.replace(
-    /CREATE UNIQUE INDEX IF NOT EXISTS[\s\S]*?;/g,
-    ''
-  );
+  // Create missing base tables without premature indexes so V0-V5 upgrades can clean/rebuild first
+  const baseTablesSql = CREATE_TABLES_SQL
+    .replace(/CREATE UNIQUE INDEX IF NOT EXISTS[\s\S]*?;/g, '')
+    .replace(/CREATE INDEX IF NOT EXISTS[\s\S]*?;/g, '');
   await db.execAsync(baseTablesSql);
 
   const result = await db.getFirstAsync<{ user_version: number }>('PRAGMA user_version;');
   const currentVersion = result?.user_version ?? 0;
 
   if (currentVersion === 0) {
-    // V0 -> V1: Ensure legacy tables have semester/exam/offset columns safely
     await db.withTransactionAsync(async () => {
       await ensureColumn(db, 'UserPreferences', 'semester_end', 'TEXT NOT NULL DEFAULT ""');
       await ensureColumn(db, 'UserPreferences', 'exam_start', 'TEXT');
@@ -147,7 +171,6 @@ export async function migrateDatabase(db: SQLiteDatabase): Promise<void> {
   }
 
   if (currentVersion <= 1) {
-    // V1 -> V2: ExamPeriods table & non-duplicating exam date migration
     await db.withTransactionAsync(async () => {
       await db.execAsync(`
         CREATE TABLE IF NOT EXISTS ExamPeriods (
@@ -181,7 +204,6 @@ export async function migrateDatabase(db: SQLiteDatabase): Promise<void> {
   }
 
   if (currentVersion <= 2) {
-    // V2 -> V3: Dated Manual Adjustments table
     await db.withTransactionAsync(async () => {
       await db.execAsync(`
         CREATE TABLE IF NOT EXISTS ManualAdjustments (
@@ -209,9 +231,7 @@ export async function migrateDatabase(db: SQLiteDatabase): Promise<void> {
   }
 
   if (currentVersion <= 3) {
-    // V3 -> V4: Timetable effective-date versioning, lab end period, deduplication, and legacy offset separation
     await db.withTransactionAsync(async () => {
-      // Repair any legacy tables if an older buggy build bumped user_version before adding columns
       await ensureColumn(db, 'UserPreferences', 'semester_end', 'TEXT NOT NULL DEFAULT ""');
       await ensureColumn(db, 'UserPreferences', 'exam_start', 'TEXT');
       await ensureColumn(db, 'UserPreferences', 'exam_end', 'TEXT');
@@ -222,7 +242,6 @@ export async function migrateDatabase(db: SQLiteDatabase): Promise<void> {
       await ensureColumn(db, 'TimetableSlots', 'effective_to', 'TEXT');
       await ensureColumn(db, 'TimetableSlots', 'needs_resolution', 'INTEGER NOT NULL DEFAULT 0');
 
-      // Reconcile v3 rows where dated ManualAdjustments were also added onto Subjects.manual_*_offset
       await db.runAsync(`
         UPDATE Subjects
         SET manual_held_offset = manual_held_offset - COALESCE((
@@ -236,41 +255,305 @@ export async function migrateDatabase(db: SQLiteDatabase): Promise<void> {
         );
       `);
 
-      // Deduplicate identical rows only, preserving differing/overlapping subjects for user resolution
       await reconcileActiveSlotsBeforeIndexing(db);
-
-      await db.execAsync('DROP INDEX IF EXISTS idx_unique_active_slot;');
-      await db.execAsync(`
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_active_slot
-        ON TimetableSlots(day_of_week, period_num)
-        WHERE effective_to IS NULL AND needs_resolution = 0;
-      `);
 
       await assertRequiredColumns(db, 'UserPreferences', REQUIRED_USER_PREF_COLUMNS);
       await assertRequiredColumns(db, 'Subjects', REQUIRED_SUBJECT_COLUMNS);
-      await assertRequiredColumns(db, 'TimetableSlots', REQUIRED_TIMETABLE_SLOT_COLUMNS);
+      await assertRequiredColumns(db, 'TimetableSlots', REQUIRED_TIMETABLE_SLOT_COLUMNS_V5);
       await db.execAsync('PRAGMA user_version = 4;');
     });
   }
 
   if (currentVersion <= 4) {
-    // V4 -> V5: Preserve legacy slot conflicts with needs_resolution instead of dropping subjects
     await db.withTransactionAsync(async () => {
       await ensureColumn(db, 'TimetableSlots', 'needs_resolution', 'INTEGER NOT NULL DEFAULT 0');
       await reconcileActiveSlotsBeforeIndexing(db);
-
-      await db.execAsync('DROP INDEX IF EXISTS idx_unique_active_slot;');
-      await db.execAsync(`
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_unique_active_slot
-        ON TimetableSlots(day_of_week, period_num)
-        WHERE effective_to IS NULL AND needs_resolution = 0;
-      `);
-
-      await assertRequiredColumns(db, 'TimetableSlots', REQUIRED_TIMETABLE_SLOT_COLUMNS);
+      await assertRequiredColumns(db, 'TimetableSlots', REQUIRED_TIMETABLE_SLOT_COLUMNS_V5);
       await db.execAsync('PRAGMA user_version = 5;');
     });
   }
 
-  // Seed default preferences row
+  if (currentVersion <= 5) {
+    // V5 -> V6: Time-interval schedule revisions, stable class_id meetings, unit attendance, and exception mapping
+    await db.withTransactionAsync(async () => {
+      const nowIso = new Date().toISOString();
+
+      // 1. Rebuild PeriodTimings to drop legacy single-column UNIQUE(period_num) and support weekday scopes
+      await ensureColumn(db, 'PeriodTimings', 'day_of_week', 'TEXT');
+      await ensureColumn(db, 'PeriodTimings', 'start_minute', 'INTEGER');
+      await ensureColumn(db, 'PeriodTimings', 'end_minute', 'INTEGER');
+
+      const timingCols = await getTableColumns(db, 'PeriodTimings');
+      const existingTimings = await db.getAllAsync<{
+        row_id: number;
+        day_of_week: string | null;
+        period_num: number;
+        start_time: string;
+        end_time: string;
+        start_minute: number | null;
+        end_minute: number | null;
+      }>(
+        `SELECT ${timingCols.has('id') ? 'id' : 'rowid'} AS row_id, day_of_week, period_num, start_time, end_time, start_minute, end_minute FROM PeriodTimings ORDER BY row_id ASC;`
+      );
+
+      await db.execAsync(`
+        CREATE TABLE IF NOT EXISTS PeriodTimings_v6 (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          day_of_week TEXT CHECK(day_of_week IS NULL OR day_of_week IN ('Monday','Tuesday','Wednesday','Thursday','Friday','Saturday')),
+          period_num INTEGER NOT NULL,
+          start_time TEXT NOT NULL,
+          end_time TEXT NOT NULL,
+          start_minute INTEGER,
+          end_minute INTEGER
+        );
+      `);
+
+      const defaultTimingMap = new Map<number, { startMin: number; endMin: number }>();
+      for (const t of existingTimings) {
+        const startMin = t.start_minute ?? parseClockTimeToMinutes(t.start_time, false);
+        const endMin = t.end_minute ?? parseClockTimeToMinutes(t.end_time, true);
+        await db.runAsync(
+          `INSERT INTO PeriodTimings_v6 (id, day_of_week, period_num, start_time, end_time, start_minute, end_minute)
+           VALUES (?, ?, ?, ?, ?, ?, ?);`,
+          [t.row_id, t.day_of_week ?? null, t.period_num, t.start_time, t.end_time, startMin, endMin]
+        );
+        if (!t.day_of_week && startMin !== null && endMin !== null && validateTimeInterval(startMin, endMin).valid) {
+          defaultTimingMap.set(t.period_num, { startMin, endMin });
+        }
+      }
+
+      await db.execAsync('DROP TABLE PeriodTimings;');
+      await db.execAsync('ALTER TABLE PeriodTimings_v6 RENAME TO PeriodTimings;');
+      await db.execAsync(`
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_period_timings_scope
+        ON PeriodTimings(COALESCE(day_of_week, ''), period_num);
+      `);
+
+      // 2. Ensure SubjectAliases table
+      await db.execAsync(`
+        CREATE TABLE IF NOT EXISTS SubjectAliases (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          alias_normalized TEXT NOT NULL UNIQUE,
+          subject_id INTEGER NOT NULL,
+          created_at TEXT NOT NULL DEFAULT '',
+          FOREIGN KEY (subject_id) REFERENCES Subjects(id) ON DELETE CASCADE
+        );
+      `);
+
+      // 3. Upgrade TimetableSlots with class_id, start_minute, end_minute, attendance_units, timestamps
+      await ensureColumn(db, 'TimetableSlots', 'class_id', "TEXT NOT NULL DEFAULT ''");
+      await ensureColumn(db, 'TimetableSlots', 'start_minute', 'INTEGER');
+      await ensureColumn(db, 'TimetableSlots', 'end_minute', 'INTEGER');
+      await ensureColumn(db, 'TimetableSlots', 'attendance_units', 'INTEGER NOT NULL DEFAULT 1');
+      await ensureColumn(db, 'TimetableSlots', 'created_at', "TEXT NOT NULL DEFAULT ''");
+      await ensureColumn(db, 'TimetableSlots', 'updated_at', "TEXT NOT NULL DEFAULT ''");
+
+      const legacySlots = await db.getAllAsync<{
+        id: number;
+        class_id: string;
+        day_of_week: string;
+        period_num: number;
+        end_period_num: number | null;
+        start_minute: number | null;
+        end_minute: number | null;
+        subject_id: number;
+        effective_from: string | null;
+        effective_to: string | null;
+        attendance_units: number;
+        needs_resolution: number;
+        created_at: string;
+        updated_at: string;
+      }>('SELECT * FROM TimetableSlots ORDER BY id ASC;');
+
+      // Group disjoint historical revisions that share exact legacy meeting key into one stable class_id
+      const classIdByLegacyKey = new Map<string, string>();
+      const migratedSlots: typeof legacySlots = [];
+
+      for (const sl of legacySlots) {
+        const endP = sl.end_period_num && sl.end_period_num > sl.period_num ? sl.end_period_num : sl.period_num;
+        let classId = sl.class_id?.trim() || '';
+        if (!classId) {
+          const legacyKey = `${sl.day_of_week}|${sl.period_num}|${endP}|${sl.subject_id}`;
+          const candidateExisting = classIdByLegacyKey.get(legacyKey);
+          if (candidateExisting) {
+            const overlapsSameKey = migratedSlots.some(
+              (m) =>
+                m.class_id === candidateExisting &&
+                !(
+                  (m.effective_to && sl.effective_from && m.effective_to < sl.effective_from) ||
+                  (sl.effective_to && m.effective_from && sl.effective_to < m.effective_from)
+                )
+            );
+            classId = overlapsSameKey ? generateClassId() : candidateExisting;
+          } else {
+            classId = generateClassId();
+            classIdByLegacyKey.set(legacyKey, classId);
+          }
+        }
+
+        const startMin =
+          sl.start_minute !== null && sl.start_minute !== undefined
+            ? sl.start_minute
+            : (defaultTimingMap.get(sl.period_num)?.startMin ?? null);
+        const endMin =
+          sl.end_minute !== null && sl.end_minute !== undefined
+            ? sl.end_minute
+            : (defaultTimingMap.get(endP)?.endMin ?? null);
+
+        const hasInvalidInterval =
+          startMin !== null &&
+          endMin !== null &&
+          !validateTimeInterval(startMin, endMin).valid;
+
+        const needsResolution = hasInvalidInterval ? 1 : (sl.needs_resolution ?? 0);
+        const units = sl.attendance_units > 0 ? sl.attendance_units : 1;
+        const createdAt = sl.created_at || nowIso;
+        const updatedAt = sl.updated_at || nowIso;
+
+        await db.runAsync(
+          `UPDATE TimetableSlots
+           SET class_id = ?, start_minute = ?, end_minute = ?, attendance_units = ?,
+               needs_resolution = ?, created_at = ?, updated_at = ?
+           WHERE id = ?;`,
+          [classId, startMin, endMin, units, needsResolution, createdAt, updatedAt, sl.id]
+        );
+
+        migratedSlots.push({
+          ...sl,
+          class_id: classId,
+          start_minute: startMin,
+          end_minute: endMin,
+          attendance_units: units,
+          needs_resolution: needsResolution,
+          created_at: createdAt,
+          updated_at: updatedAt,
+        });
+      }
+
+      // Drop legacy period_num uniqueness constraint and create V6 range indexes
+      await db.execAsync('DROP INDEX IF EXISTS idx_unique_active_slot;');
+      await db.execAsync(`
+        CREATE INDEX IF NOT EXISTS idx_slots_day_range
+        ON TimetableSlots(day_of_week, effective_from, effective_to);
+      `);
+      await db.execAsync(`
+        CREATE INDEX IF NOT EXISTS idx_slots_class_range
+        ON TimetableSlots(class_id, effective_from, effective_to);
+      `);
+
+      // 4. Rebuild DailyExceptions to attach stable class_id, start_minute, end_minute, units
+      const beforeExceptionCountRow = await db.getFirstAsync<{ cnt: number }>(
+        'SELECT COUNT(*) AS cnt FROM DailyExceptions;'
+      );
+      const beforeExceptionCount = beforeExceptionCountRow?.cnt ?? 0;
+
+      await ensureColumn(db, 'DailyExceptions', 'class_id', 'TEXT');
+      await ensureColumn(db, 'DailyExceptions', 'start_minute', 'INTEGER');
+      await ensureColumn(db, 'DailyExceptions', 'end_minute', 'INTEGER');
+      await ensureColumn(db, 'DailyExceptions', 'units', 'INTEGER NOT NULL DEFAULT 1');
+
+      const existingExceptions = await db.getAllAsync<{
+        id: number;
+        date: string;
+        period_num: number;
+        class_id: string | null;
+        subject_id: number;
+        start_minute: number | null;
+        end_minute: number | null;
+        units: number | null;
+        status: string;
+      }>('SELECT id, date, period_num, class_id, subject_id, start_minute, end_minute, units, status FROM DailyExceptions ORDER BY id ASC;');
+
+      await db.execAsync(`
+        CREATE TABLE IF NOT EXISTS DailyExceptions_v6 (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          date TEXT NOT NULL,
+          period_num INTEGER NOT NULL DEFAULT 0,
+          class_id TEXT,
+          subject_id INTEGER NOT NULL,
+          start_minute INTEGER,
+          end_minute INTEGER,
+          units INTEGER NOT NULL DEFAULT 1,
+          status TEXT NOT NULL CHECK(status IN ('absent', 'cancelled')),
+          FOREIGN KEY (subject_id) REFERENCES Subjects(id) ON DELETE CASCADE
+        );
+      `);
+
+      for (const ex of existingExceptions) {
+        let mappedClassId = ex.class_id ?? null;
+        let mappedStart = ex.start_minute ?? null;
+        let mappedEnd = ex.end_minute ?? null;
+
+        if (!mappedClassId) {
+          const exWeekday = JS_DAYS[parseLocalIsoDate(ex.date).getDay()];
+          const matchingSlot = migratedSlots
+            .filter(
+              (sl) =>
+                sl.day_of_week === exWeekday &&
+                sl.subject_id === ex.subject_id &&
+                sl.period_num === ex.period_num &&
+                (!sl.effective_from || ex.date >= sl.effective_from) &&
+                (!sl.effective_to || ex.date <= sl.effective_to)
+            )
+            .sort((a, b) => a.needs_resolution - b.needs_resolution || a.id - b.id)[0];
+
+          if (matchingSlot) {
+            mappedClassId = matchingSlot.class_id;
+            mappedStart = matchingSlot.start_minute;
+            mappedEnd = matchingSlot.end_minute;
+          }
+        }
+
+        await db.runAsync(
+          `INSERT INTO DailyExceptions_v6 (id, date, period_num, class_id, subject_id, start_minute, end_minute, units, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+          [
+            ex.id,
+            ex.date,
+            ex.period_num,
+            mappedClassId,
+            ex.subject_id,
+            mappedStart,
+            mappedEnd,
+            ex.units && ex.units > 0 ? ex.units : 1,
+            ex.status,
+          ]
+        );
+      }
+
+      await db.execAsync('DROP TABLE DailyExceptions;');
+      await db.execAsync('ALTER TABLE DailyExceptions_v6 RENAME TO DailyExceptions;');
+      await db.execAsync(`
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_daily_exception_class
+        ON DailyExceptions(date, class_id)
+        WHERE class_id IS NOT NULL;
+      `);
+      await db.execAsync(`
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_daily_exception_legacy
+        ON DailyExceptions(date, period_num, subject_id)
+        WHERE class_id IS NULL;
+      `);
+
+      // 5. Verification before advancing user_version
+      const afterExceptionCountRow = await db.getFirstAsync<{ cnt: number }>(
+        'SELECT COUNT(*) AS cnt FROM DailyExceptions;'
+      );
+      if ((afterExceptionCountRow?.cnt ?? 0) !== beforeExceptionCount) {
+        throw new Error('Migration verification failed: DailyExceptions row count mismatch.');
+      }
+
+      const fkViolations = await db.getAllAsync<Record<string, unknown>>('PRAGMA foreign_key_check;');
+      if (fkViolations.length > 0) {
+        throw new Error(`Migration verification failed: ${fkViolations.length} foreign key violation(s).`);
+      }
+
+      await assertRequiredColumns(db, 'UserPreferences', REQUIRED_USER_PREF_COLUMNS);
+      await assertRequiredColumns(db, 'Subjects', REQUIRED_SUBJECT_COLUMNS);
+      await assertRequiredColumns(db, 'TimetableSlots', REQUIRED_TIMETABLE_SLOT_COLUMNS_V6);
+      await assertRequiredColumns(db, 'DailyExceptions', REQUIRED_DAILY_EXCEPTION_COLUMNS_V6);
+      await db.execAsync('PRAGMA user_version = 6;');
+    });
+  }
+
   await db.execAsync(SEED_PREFERENCES_SQL);
 }

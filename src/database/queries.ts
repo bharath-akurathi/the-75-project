@@ -1,11 +1,28 @@
 /**
- * The 75 Project — Database Query Functions
- * All CRUD operations using expo-sqlite async API
+ * The 75 Project — Database Query Functions (v2.1 / Schema v6)
+ * All CRUD operations using expo-sqlite async API with stable class_id meetings,
+ * half-open time-interval conflict checks, weekday-scoped period templates, and 4 edit scopes.
  */
 
 import type { SQLiteDatabase } from 'expo-sqlite';
 import type { ValidatedTimetableData } from '@/utils/jsonValidator';
 import { formatDate, getPreviousDateStr } from '@/utils/dateHelpers';
+import {
+  dateRangesShareWeekday,
+  generateClassId,
+  intervalsOverlap,
+  minutesToClockTime,
+  normalizeSubjectKey,
+  parseClockTimeToMinutes,
+  validateTimeInterval,
+} from '@/utils/timeHelpers';
+import {
+  doesRevisionOverlapRange,
+  splitRevisionForEditRange,
+  type ScheduleRevision,
+  type ScheduleScopeSpec,
+} from '@/services/scheduleEngine';
+import type { ShiftAllPlan } from '@/services/conflictResolver';
 import { selectEligibleSlotsForDay } from './slotEligibility';
 
 // ============================================================
@@ -24,9 +41,12 @@ export interface UserPreferences {
 
 export interface PeriodTiming {
   id: number;
+  day_of_week?: string | null;
   period_num: number;
   start_time: string;
   end_time: string;
+  start_minute?: number | null;
+  end_minute?: number | null;
 }
 
 export interface Subject {
@@ -37,15 +57,28 @@ export interface Subject {
   manual_attended_offset: number;
 }
 
+export interface SubjectAlias {
+  id: number;
+  alias_normalized: string;
+  subject_id: number;
+  created_at: string;
+}
+
 export interface TimetableSlot {
   id: number;
+  class_id?: string;
   day_of_week: string;
   period_num: number;
   end_period_num: number | null;
+  start_minute?: number | null;
+  end_minute?: number | null;
   subject_id: number;
   effective_from: string | null;
   effective_to: string | null;
+  attendance_units?: number;
   needs_resolution?: number;
+  created_at?: string;
+  updated_at?: string;
 }
 
 export type SlotConflictResolution = 'fail' | 'replace_prospective' | 'replace_retrospective';
@@ -54,9 +87,14 @@ export interface TimetableConflict {
   day: string;
   periodNum: number;
   endPeriodNum: number | null;
+  startMinute?: number | null;
+  endMinute?: number | null;
   existingSlotId: number;
+  existingClassId?: string;
   existingPeriodNum: number;
   existingEndPeriodNum: number | null;
+  existingStartMinute?: number | null;
+  existingEndMinute?: number | null;
   existingSubjectId: number;
   existingSubjectName: string;
   incomingSubjectName: string;
@@ -97,13 +135,9 @@ export function doPeriodRangesOverlap(
   return startA <= resolvedEndB && startB <= resolvedEndA;
 }
 
-function formatPeriodSpan(start: number, end: number | null | undefined): string {
-  return end != null && end > start ? `P${start}-${end}` : `P${start}`;
-}
-
 export interface TimetableSlotWithSubject extends TimetableSlot {
   subject_name: string;
-  subject_type: string;
+  subject_type: 'theory' | 'lab' | string;
   start_time?: string;
   end_time?: string;
 }
@@ -112,7 +146,11 @@ export interface DailyException {
   id: number;
   date: string;
   period_num: number;
+  class_id?: string | null;
   subject_id: number;
+  start_minute?: number | null;
+  end_minute?: number | null;
+  units?: number;
   status: 'absent' | 'cancelled';
 }
 
@@ -147,26 +185,29 @@ export interface AddManualAdjustmentInput {
   heldDelta: number;
   attendedDelta: number;
   actionType: ManualAdjustmentActionType;
-  note?: string;
+  note?: string | null;
 }
 
 // ============================================================
-// Preferences
+// User Preferences
 // ============================================================
 
 export async function getPreferences(db: SQLiteDatabase): Promise<UserPreferences> {
-  const result = await db.getFirstAsync<UserPreferences>(
+  const row = await db.getFirstAsync<UserPreferences>(
     'SELECT * FROM UserPreferences WHERE id = 1;'
   );
-  return result ?? {
-    id: 1,
-    calculation_mode: 'aggregate',
-    semester_start: '',
-    semester_end: '',
-    exam_start: null,
-    exam_end: null,
-    onboarding_complete: 0,
-  };
+  if (!row) {
+    return {
+      id: 1,
+      calculation_mode: 'aggregate',
+      semester_start: '',
+      semester_end: '',
+      exam_start: null,
+      exam_end: null,
+      onboarding_complete: 0,
+    };
+  }
+  return row;
 }
 
 export async function setCalculationMode(
@@ -179,24 +220,12 @@ export async function setCalculationMode(
   );
 }
 
-export async function setSemesterStart(
-  db: SQLiteDatabase,
-  date: string
-): Promise<void> {
-  await db.runAsync(
-    'UPDATE UserPreferences SET semester_start = ? WHERE id = 1;',
-    [date]
-  );
+export async function setSemesterStart(db: SQLiteDatabase, date: string): Promise<void> {
+  await db.runAsync('UPDATE UserPreferences SET semester_start = ? WHERE id = 1;', [date]);
 }
 
-export async function setSemesterEnd(
-  db: SQLiteDatabase,
-  date: string
-): Promise<void> {
-  await db.runAsync(
-    'UPDATE UserPreferences SET semester_end = ? WHERE id = 1;',
-    [date]
-  );
+export async function setSemesterEnd(db: SQLiteDatabase, date: string): Promise<void> {
+  await db.runAsync('UPDATE UserPreferences SET semester_end = ? WHERE id = 1;', [date]);
 }
 
 export async function setExamDates(
@@ -211,18 +240,32 @@ export async function setExamDates(
 }
 
 export async function setOnboardingComplete(db: SQLiteDatabase): Promise<void> {
-  await db.runAsync(
-    'UPDATE UserPreferences SET onboarding_complete = 1 WHERE id = 1;'
-  );
+  await db.runAsync('UPDATE UserPreferences SET onboarding_complete = 1 WHERE id = 1;');
 }
 
 // ============================================================
-// Period Timings
+// Period Timings (Default & Per-Weekday Templates)
 // ============================================================
 
-export async function getAllPeriodTimings(db: SQLiteDatabase): Promise<PeriodTiming[]> {
+export async function getAllPeriodTimings(
+  db: SQLiteDatabase,
+  dayOfWeek?: string | null
+): Promise<PeriodTiming[]> {
+  if (dayOfWeek) {
+    const dayRows = await db.getAllAsync<PeriodTiming>(
+      'SELECT * FROM PeriodTimings WHERE day_of_week = ? ORDER BY period_num ASC;',
+      [dayOfWeek]
+    );
+    if (dayRows.length > 0) return dayRows;
+  }
   return db.getAllAsync<PeriodTiming>(
-    'SELECT * FROM PeriodTimings ORDER BY period_num ASC;'
+    'SELECT * FROM PeriodTimings WHERE day_of_week IS NULL ORDER BY period_num ASC;'
+  );
+}
+
+export async function getAllPeriodTimingTemplates(db: SQLiteDatabase): Promise<PeriodTiming[]> {
+  return db.getAllAsync<PeriodTiming>(
+    "SELECT * FROM PeriodTimings ORDER BY COALESCE(day_of_week, ''), period_num ASC;"
   );
 }
 
@@ -230,27 +273,162 @@ export async function setPeriodTiming(
   db: SQLiteDatabase,
   periodNum: number,
   startTime: string,
-  endTime: string
+  endTime: string,
+  dayOfWeek: string | null = null
 ): Promise<void> {
+  const startMin = parseClockTimeToMinutes(startTime, false);
+  const endMin = parseClockTimeToMinutes(endTime, true);
   await db.runAsync(
-    `INSERT INTO PeriodTimings (period_num, start_time, end_time)
-     VALUES (?, ?, ?)
-     ON CONFLICT(period_num) DO UPDATE SET start_time = excluded.start_time, end_time = excluded.end_time;`,
-    [periodNum, startTime, endTime]
+    `INSERT INTO PeriodTimings (day_of_week, period_num, start_time, end_time, start_minute, end_minute)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(COALESCE(day_of_week, ''), period_num) DO UPDATE SET
+       start_time = excluded.start_time,
+       end_time = excluded.end_time,
+       start_minute = excluded.start_minute,
+       end_minute = excluded.end_minute;`,
+    [dayOfWeek, periodNum, startTime, endTime, startMin, endMin]
   );
 }
 
 export async function bulkInsertPeriodTimings(
   db: SQLiteDatabase,
-  timings: { period_num: number; start_time: string; end_time: string }[]
+  timings: { period_num: number; start_time: string; end_time: string }[],
+  dayOfWeek: string | null = null
 ): Promise<void> {
-  for (const t of timings) {
-    await setPeriodTiming(db, t.period_num, t.start_time, t.end_time);
+  await db.withTransactionAsync(async () => {
+    if (dayOfWeek === null) {
+      await db.runAsync('DELETE FROM PeriodTimings WHERE day_of_week IS NULL;');
+    } else {
+      await db.runAsync('DELETE FROM PeriodTimings WHERE day_of_week = ?;', [dayOfWeek]);
+    }
+    for (const t of timings) {
+      await setPeriodTiming(db, t.period_num, t.start_time, t.end_time, dayOfWeek);
+    }
+  });
+}
+
+export async function countSlotsReferencingPeriod(
+  db: SQLiteDatabase,
+  periodNum: number,
+  dayOfWeek: string | null = null
+): Promise<number> {
+  if (dayOfWeek) {
+    const row = await db.getFirstAsync<{ cnt: number }>(
+      `SELECT COUNT(*) AS cnt FROM TimetableSlots
+       WHERE day_of_week = ? AND effective_to IS NULL
+         AND period_num <= ? AND COALESCE(end_period_num, period_num) >= ?;`,
+      [dayOfWeek, periodNum, periodNum]
+    );
+    return row?.cnt ?? 0;
   }
+  const row = await db.getFirstAsync<{ cnt: number }>(
+    `SELECT COUNT(*) AS cnt FROM TimetableSlots
+     WHERE effective_to IS NULL
+       AND period_num <= ? AND COALESCE(end_period_num, period_num) >= ?;`,
+    [periodNum, periodNum]
+  );
+  return row?.cnt ?? 0;
+}
+
+export async function copyPeriodTimingsToDays(
+  db: SQLiteDatabase,
+  timings: { period_num: number; start_time: string; end_time: string }[],
+  targetDays: string[]
+): Promise<void> {
+  await db.withTransactionAsync(async () => {
+    for (const day of targetDays) {
+      await db.runAsync('DELETE FROM PeriodTimings WHERE day_of_week = ?;', [day]);
+      for (const t of timings) {
+        await setPeriodTiming(db, t.period_num, t.start_time, t.end_time, day);
+      }
+    }
+  });
+}
+
+export async function savePeriodTimingsTemplate(
+  db: SQLiteDatabase,
+  timings: { period_num: number; start_time: string; end_time: string }[],
+  dayOfWeek: string | null = null,
+  options?: {
+    applyToExistingClasses?: boolean;
+    effectiveFrom?: string | null;
+    effectiveTo?: string | null;
+  }
+): Promise<{ updatedClasses: number }> {
+  let updatedClasses = 0;
+
+  await db.withTransactionAsync(async () => {
+    if (dayOfWeek === null) {
+      await db.runAsync('DELETE FROM PeriodTimings WHERE day_of_week IS NULL;');
+    } else {
+      await db.runAsync('DELETE FROM PeriodTimings WHERE day_of_week = ?;', [dayOfWeek]);
+    }
+    for (const t of timings) {
+      await setPeriodTiming(db, t.period_num, t.start_time, t.end_time, dayOfWeek);
+    }
+
+    if (options?.applyToExistingClasses) {
+      const timingMap = new Map<number, { startMin: number; endMin: number }>();
+      for (const t of timings) {
+        const s = parseClockTimeToMinutes(t.start_time, false);
+        const e = parseClockTimeToMinutes(t.end_time, true);
+        if (s !== null && e !== null && validateTimeInterval(s, e).valid) {
+          timingMap.set(t.period_num, { startMin: s, endMin: e });
+        }
+      }
+
+      const slots = dayOfWeek
+        ? await db.getAllAsync<TimetableSlot>(
+            'SELECT * FROM TimetableSlots WHERE day_of_week = ? AND period_num > 0;',
+            [dayOfWeek]
+          )
+        : await db.getAllAsync<TimetableSlot>(
+            'SELECT * FROM TimetableSlots WHERE period_num > 0;'
+          );
+
+      const editFrom = options.effectiveFrom ?? null;
+      const editTo = options.effectiveTo ?? null;
+      const nowIso = new Date().toISOString();
+
+      for (const slot of slots) {
+        if (!doesRevisionOverlapRange(slot, editFrom, editTo)) continue;
+        const startT = timingMap.get(slot.period_num);
+        const endT = timingMap.get(slot.end_period_num ?? slot.period_num);
+        if (!startT || !endT || endT.endMin <= startT.startMin) continue;
+
+        if (editFrom === null && editTo === null) {
+          await db.runAsync(
+            `UPDATE TimetableSlots
+             SET start_minute = ?, end_minute = ?, needs_resolution = 0, updated_at = ?
+             WHERE id = ?;`,
+            [startT.startMin, endT.endMin, nowIso, slot.id]
+          );
+          updatedClasses++;
+        } else {
+          const resolvedUnits = slot.attendance_units ?? 1;
+          await replaceSlotInScope(db, slot, {
+            subjectId: slot.subject_id,
+            dayOfWeek: slot.day_of_week,
+            periodNum: slot.period_num,
+            endPeriodNum: slot.end_period_num,
+            startMinute: startT.startMin,
+            endMinute: endT.endMin,
+            attendanceUnits: resolvedUnits > 0 ? resolvedUnits : 1,
+            effectiveFrom: editFrom,
+            effectiveTo: editTo,
+            preserveClassId: true,
+          });
+          updatedClasses++;
+        }
+      }
+    }
+  });
+
+  return { updatedClasses };
 }
 
 // ============================================================
-// Subjects
+// Subjects & Aliases
 // ============================================================
 
 export async function getAllSubjects(db: SQLiteDatabase): Promise<Subject[]> {
@@ -264,7 +442,7 @@ export async function addSubject(
 ): Promise<number> {
   const result = await db.runAsync(
     'INSERT INTO Subjects (name, type) VALUES (?, ?);',
-    [name, type]
+    [name.trim(), type]
   );
   return result.lastInsertRowId;
 }
@@ -274,11 +452,10 @@ export async function renameSubject(
   id: number,
   newName: string
 ): Promise<void> {
-  await db.runAsync('UPDATE Subjects SET name = ? WHERE id = ?;', [newName, id]);
+  await db.runAsync('UPDATE Subjects SET name = ? WHERE id = ?;', [newName.trim(), id]);
 }
 
 export async function deleteSubject(db: SQLiteDatabase, id: number): Promise<void> {
-  // Cascade will handle TimetableSlots and DailyExceptions
   await db.runAsync('DELETE FROM Subjects WHERE id = ?;', [id]);
 }
 
@@ -291,6 +468,26 @@ export async function updateSubjectOffsets(
   await db.runAsync(
     'UPDATE Subjects SET manual_held_offset = ?, manual_attended_offset = ? WHERE id = ?;',
     [heldOffset, attendedOffset, id]
+  );
+}
+
+export async function getSubjectAliases(db: SQLiteDatabase): Promise<SubjectAlias[]> {
+  return db.getAllAsync<SubjectAlias>('SELECT * FROM SubjectAliases ORDER BY id ASC;');
+}
+
+export async function saveSubjectAlias(
+  db: SQLiteDatabase,
+  aliasRaw: string,
+  subjectId: number
+): Promise<void> {
+  const normalized = normalizeSubjectKey(aliasRaw);
+  if (!normalized) return;
+  const nowIso = new Date().toISOString();
+  await db.runAsync(
+    `INSERT INTO SubjectAliases (alias_normalized, subject_id, created_at)
+     VALUES (?, ?, ?)
+     ON CONFLICT(alias_normalized) DO UPDATE SET subject_id = excluded.subject_id;`,
+    [normalized, subjectId, nowIso]
   );
 }
 
@@ -313,9 +510,6 @@ export async function getManualAdjustments(
   );
 }
 
-/**
- * Records a dated manual adjustment without altering legacy undated offsets on Subjects.
- */
 export async function addManualAdjustment(
   db: SQLiteDatabase,
   input: AddManualAdjustmentInput
@@ -336,9 +530,6 @@ export async function addManualAdjustment(
   return result.lastInsertRowId;
 }
 
-/**
- * Deletes a dated manual adjustment cleanly from ManualAdjustments.
- */
 export async function deleteManualAdjustment(
   db: SQLiteDatabase,
   adjustmentId: number
@@ -347,32 +538,134 @@ export async function deleteManualAdjustment(
 }
 
 // ============================================================
-// Timetable Slots
+// Timetable Slots & Revision Management
 // ============================================================
 
 const SLOT_WITH_SUBJECT_SELECT = `
   SELECT ts.*, s.name as subject_name, s.type as subject_type,
-         pt_start.start_time as start_time,
-         pt_end.end_time as end_time
+         COALESCE(pt_day_start.start_time, pt_def_start.start_time) as template_start_time,
+         COALESCE(pt_day_end.end_time, pt_def_end.end_time) as template_end_time
   FROM TimetableSlots ts
   JOIN Subjects s ON ts.subject_id = s.id
-  LEFT JOIN PeriodTimings pt_start ON ts.period_num = pt_start.period_num
-  LEFT JOIN PeriodTimings pt_end ON COALESCE(ts.end_period_num, ts.period_num) = pt_end.period_num
+  LEFT JOIN PeriodTimings pt_day_start
+    ON pt_day_start.day_of_week = ts.day_of_week AND pt_day_start.period_num = ts.period_num
+  LEFT JOIN PeriodTimings pt_def_start
+    ON pt_def_start.day_of_week IS NULL AND pt_def_start.period_num = ts.period_num
+  LEFT JOIN PeriodTimings pt_day_end
+    ON pt_day_end.day_of_week = ts.day_of_week AND pt_day_end.period_num = COALESCE(ts.end_period_num, ts.period_num)
+  LEFT JOIN PeriodTimings pt_def_end
+    ON pt_def_end.day_of_week IS NULL AND pt_def_end.period_num = COALESCE(ts.end_period_num, ts.period_num)
 `;
 
+function mapSlotWithSubjectRow(
+  row: TimetableSlotWithSubject & { template_start_time?: string; template_end_time?: string }
+): TimetableSlotWithSubject {
+  const startTime =
+    row.start_minute !== null && row.start_minute !== undefined
+      ? minutesToClockTime(row.start_minute)
+      : row.template_start_time;
+  const endTime =
+    row.end_minute !== null && row.end_minute !== undefined
+      ? minutesToClockTime(row.end_minute)
+      : row.template_end_time;
+
+  return {
+    id: row.id,
+    class_id: row.class_id || `legacy_${row.id}`,
+    day_of_week: row.day_of_week,
+    period_num: row.period_num,
+    end_period_num: row.end_period_num ?? null,
+    start_minute: row.start_minute ?? null,
+    end_minute: row.end_minute ?? null,
+    subject_id: row.subject_id,
+    effective_from: row.effective_from ?? null,
+    effective_to: row.effective_to ?? null,
+    attendance_units: (row.attendance_units ?? 1) > 0 ? (row.attendance_units ?? 1) : 1,
+    needs_resolution: row.needs_resolution ?? 0,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+    subject_name: row.subject_name,
+    subject_type: row.subject_type,
+    start_time: startTime,
+    end_time: endTime,
+  };
+}
+
+async function resolveSlotMinutesFromTemplates(
+  db: SQLiteDatabase,
+  dayOfWeek: string,
+  periodNum: number,
+  endPeriodNum: number | null,
+  explicitStart?: number | null,
+  explicitEnd?: number | null
+): Promise<{ startMinute: number | null; endMinute: number | null }> {
+  if (
+    explicitStart !== null &&
+    explicitStart !== undefined &&
+    explicitEnd !== null &&
+    explicitEnd !== undefined
+  ) {
+    return { startMinute: explicitStart, endMinute: explicitEnd };
+  }
+
+  if (periodNum <= 0) {
+    return { startMinute: explicitStart ?? null, endMinute: explicitEnd ?? null };
+  }
+
+  const timings = await getAllPeriodTimings(db, dayOfWeek);
+  const byNum = new Map(timings.map((t) => [t.period_num, t]));
+  const startT = byNum.get(periodNum);
+  const endT = byNum.get(endPeriodNum && endPeriodNum > periodNum ? endPeriodNum : periodNum);
+
+  const startMin =
+    explicitStart ??
+    startT?.start_minute ??
+    (startT ? parseClockTimeToMinutes(startT.start_time, false) : null);
+  const endMin =
+    explicitEnd ??
+    endT?.end_minute ??
+    (endT ? parseClockTimeToMinutes(endT.end_time, true) : null);
+
+  return { startMinute: startMin, endMinute: endMin };
+}
+
+function doSlotEntriesOverlapInTimeOrPeriod(
+  a: Pick<TimetableSlot, 'day_of_week' | 'period_num' | 'end_period_num' | 'start_minute' | 'end_minute' | 'effective_from' | 'effective_to'>,
+  b: Pick<TimetableSlot, 'day_of_week' | 'period_num' | 'end_period_num' | 'start_minute' | 'end_minute' | 'effective_from' | 'effective_to'>
+): boolean {
+  if (a.day_of_week !== b.day_of_week) return false;
+  if (!dateRangesShareWeekday(a.day_of_week, a.effective_from, a.effective_to, b.effective_from, b.effective_to)) {
+    return false;
+  }
+
+  const aHasTime = a.start_minute != null && a.end_minute != null && a.end_minute > a.start_minute;
+  const bHasTime = b.start_minute != null && b.end_minute != null && b.end_minute > b.start_minute;
+  if (aHasTime && bHasTime) {
+    return intervalsOverlap(a.start_minute!, a.end_minute!, b.start_minute!, b.end_minute!);
+  }
+
+  if (a.period_num > 0 && b.period_num > 0) {
+    return doPeriodRangesOverlap(a.period_num, a.end_period_num, b.period_num, b.end_period_num);
+  }
+
+  return false;
+}
+
 export async function getAllSlots(db: SQLiteDatabase): Promise<TimetableSlotWithSubject[]> {
-  return db.getAllAsync<TimetableSlotWithSubject>(
+  const rows = await db.getAllAsync<any>(
     `${SLOT_WITH_SUBJECT_SELECT}
-     ORDER BY ts.day_of_week, ts.period_num, ts.id;`
+     ORDER BY ts.day_of_week, COALESCE(ts.start_minute, 9999), ts.period_num, ts.id;`
   );
+  return rows.map(mapSlotWithSubjectRow);
 }
 
 export async function getActiveSlots(db: SQLiteDatabase): Promise<TimetableSlotWithSubject[]> {
-  return db.getAllAsync<TimetableSlotWithSubject>(
+  const rows = await db.getAllAsync<any>(
     `${SLOT_WITH_SUBJECT_SELECT}
      WHERE ts.effective_to IS NULL
-     ORDER BY ts.day_of_week, ts.period_num;`
+     ORDER BY ts.day_of_week, COALESCE(ts.start_minute, 9999), ts.period_num, ts.id;`
   );
+  return rows.map(mapSlotWithSubjectRow);
 }
 
 export async function getSlotsForDay(
@@ -381,25 +674,25 @@ export async function getSlotsForDay(
   dateStr?: string
 ): Promise<TimetableSlotWithSubject[]> {
   if (dateStr) {
-    const rows = await db.getAllAsync<TimetableSlotWithSubject>(
+    const rows = await db.getAllAsync<any>(
       `${SLOT_WITH_SUBJECT_SELECT}
        WHERE ts.day_of_week = ?
          AND (ts.effective_from IS NULL OR ts.effective_from <= ?)
          AND (ts.effective_to IS NULL OR ts.effective_to >= ?)
-       ORDER BY ts.period_num, ts.id;`,
+       ORDER BY COALESCE(ts.start_minute, 9999), ts.period_num, ts.id;`,
       [dayOfWeek, dateStr, dateStr]
     );
-    return selectEligibleSlotsForDay(rows, dateStr);
+    return selectEligibleSlotsForDay(rows.map(mapSlotWithSubjectRow), dateStr);
   }
 
-  const rows = await db.getAllAsync<TimetableSlotWithSubject>(
+  const rows = await db.getAllAsync<any>(
     `${SLOT_WITH_SUBJECT_SELECT}
      WHERE ts.day_of_week = ?
        AND ts.effective_to IS NULL
-     ORDER BY ts.period_num, ts.id;`,
+     ORDER BY COALESCE(ts.start_minute, 9999), ts.period_num, ts.id;`,
     [dayOfWeek]
   );
-  return selectEligibleSlotsForDay(rows);
+  return selectEligibleSlotsForDay(rows.map(mapSlotWithSubjectRow));
 }
 
 async function closeOrDeleteSlotForProspectiveChange(
@@ -419,11 +712,118 @@ async function closeOrDeleteSlotForProspectiveChange(
   }
 
   const prevDate = getPreviousDateStr(effectiveDate);
-  // Preserve prior needs_resolution flag on historical closed rows so conflict history stays intact
-  await db.runAsync('UPDATE TimetableSlots SET effective_to = ? WHERE id = ?;', [
-    prevDate,
-    slotId,
-  ]);
+  const nowIso = new Date().toISOString();
+  await db.runAsync(
+    'UPDATE TimetableSlots SET effective_to = ?, updated_at = ? WHERE id = ?;',
+    [prevDate, nowIso, slotId]
+  );
+}
+
+async function cutoutSlotForEditRange(
+  db: SQLiteDatabase,
+  existing: TimetableSlot,
+  editFrom: string | null,
+  editTo: string | null
+): Promise<void> {
+  const split = splitRevisionForEditRange(
+    { effective_from: existing.effective_from, effective_to: existing.effective_to },
+    editFrom,
+    editTo
+  );
+  const nowIso = new Date().toISOString();
+
+  if (!split.before && !split.after) {
+    await db.runAsync('DELETE FROM TimetableSlots WHERE id = ?;', [existing.id]);
+    return;
+  }
+
+  if (split.before && !split.after) {
+    await db.runAsync(
+      'UPDATE TimetableSlots SET effective_from = ?, effective_to = ?, updated_at = ? WHERE id = ?;',
+      [split.before.effective_from, split.before.effective_to, nowIso, existing.id]
+    );
+    return;
+  }
+
+  if (!split.before && split.after) {
+    await db.runAsync(
+      'UPDATE TimetableSlots SET effective_from = ?, effective_to = ?, updated_at = ? WHERE id = ?;',
+      [split.after.effective_from, split.after.effective_to, nowIso, existing.id]
+    );
+    return;
+  }
+
+  // Both before and after exist (temporary custom range edit): keep before on existing row, insert after with same class_id
+  await db.runAsync(
+    'UPDATE TimetableSlots SET effective_from = ?, effective_to = ?, updated_at = ? WHERE id = ?;',
+    [split.before!.effective_from, split.before!.effective_to, nowIso, existing.id]
+  );
+  await db.runAsync(
+    `INSERT INTO TimetableSlots (
+       class_id, day_of_week, period_num, end_period_num, start_minute, end_minute,
+       subject_id, effective_from, effective_to, attendance_units, needs_resolution, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+    [
+      existing.class_id || generateClassId(),
+      existing.day_of_week,
+      existing.period_num,
+      existing.end_period_num ?? null,
+      existing.start_minute ?? null,
+      existing.end_minute ?? null,
+      existing.subject_id,
+      split.after!.effective_from,
+      split.after!.effective_to,
+      (existing.attendance_units ?? 1) > 0 ? (existing.attendance_units ?? 1) : 1,
+      existing.needs_resolution ?? 0,
+      existing.created_at || nowIso,
+      nowIso,
+    ]
+  );
+}
+
+async function replaceSlotInScope(
+  db: SQLiteDatabase,
+  existing: TimetableSlot,
+  nextValues: {
+    subjectId: number;
+    dayOfWeek: string;
+    periodNum: number;
+    endPeriodNum: number | null;
+    startMinute: number | null;
+    endMinute: number | null;
+    attendanceUnits: number;
+    effectiveFrom: string | null;
+    effectiveTo: string | null;
+    preserveClassId: boolean;
+  }
+): Promise<number> {
+  await cutoutSlotForEditRange(db, existing, nextValues.effectiveFrom, nextValues.effectiveTo);
+  const nowIso = new Date().toISOString();
+  const classId = nextValues.preserveClassId
+    ? existing.class_id || generateClassId()
+    : generateClassId();
+
+  const res = await db.runAsync(
+    `INSERT INTO TimetableSlots (
+       class_id, day_of_week, period_num, end_period_num, start_minute, end_minute,
+       subject_id, effective_from, effective_to, attendance_units, needs_resolution, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?);`,
+    [
+      classId,
+      nextValues.dayOfWeek,
+      nextValues.periodNum,
+      nextValues.endPeriodNum,
+      nextValues.startMinute,
+      nextValues.endMinute,
+      nextValues.subjectId,
+      nextValues.effectiveFrom,
+      nextValues.effectiveTo,
+      nextValues.attendanceUnits,
+      nowIso,
+      nowIso,
+    ]
+  );
+  return res.lastInsertRowId;
 }
 
 function resolveTargetEffectiveFrom(
@@ -451,8 +851,7 @@ function doesEffectiveStartCover(
 async function deleteOverlappingSlotsForWholeSemester(
   db: SQLiteDatabase,
   dayOfWeek: string,
-  startPeriod: number,
-  endPeriod: number | null | undefined,
+  target: Pick<TimetableSlot, 'day_of_week' | 'period_num' | 'end_period_num' | 'start_minute' | 'end_minute'>,
   excludeSlotId?: number
 ): Promise<number> {
   const sameDaySlots = await db.getAllAsync<TimetableSlot>(
@@ -463,7 +862,12 @@ async function deleteOverlappingSlotsForWholeSemester(
   let deletedCount = 0;
   for (const row of sameDaySlots) {
     if (excludeSlotId !== undefined && row.id === excludeSlotId) continue;
-    if (doPeriodRangesOverlap(startPeriod, endPeriod, row.period_num, row.end_period_num)) {
+    if (
+      doSlotEntriesOverlapInTimeOrPeriod(
+        { ...target, effective_from: null, effective_to: null },
+        { ...row, effective_from: null, effective_to: null }
+      )
+    ) {
       await db.runAsync('DELETE FROM TimetableSlots WHERE id = ?;', [row.id]);
       deletedCount++;
     }
@@ -471,7 +875,10 @@ async function deleteOverlappingSlotsForWholeSemester(
   return deletedCount;
 }
 
-async function refreshNeedsResolutionForDay(db: SQLiteDatabase, dayOfWeek: string): Promise<void> {
+export async function refreshNeedsResolutionForDay(
+  db: SQLiteDatabase,
+  dayOfWeek: string
+): Promise<void> {
   const active = await db.getAllAsync<TimetableSlot>(
     'SELECT * FROM TimetableSlots WHERE day_of_week = ? AND effective_to IS NULL ORDER BY id ASC;',
     [dayOfWeek]
@@ -479,15 +886,15 @@ async function refreshNeedsResolutionForDay(db: SQLiteDatabase, dayOfWeek: strin
 
   const overlappingIds = new Set<number>();
   for (let i = 0; i < active.length; i++) {
+    if (
+      active[i].start_minute != null &&
+      active[i].end_minute != null &&
+      active[i].end_minute! <= active[i].start_minute!
+    ) {
+      overlappingIds.add(active[i].id);
+    }
     for (let j = i + 1; j < active.length; j++) {
-      if (
-        doPeriodRangesOverlap(
-          active[i].period_num,
-          active[i].end_period_num,
-          active[j].period_num,
-          active[j].end_period_num
-        )
-      ) {
+      if (doSlotEntriesOverlapInTimeOrPeriod(active[i], active[j])) {
         overlappingIds.add(active[i].id);
         overlappingIds.add(active[j].id);
       }
@@ -512,94 +919,521 @@ export async function addSlot(
   subjectId: number,
   options?: {
     effectiveFrom?: string | null;
+    effectiveTo?: string | null;
     endPeriodNum?: number | null;
+    startMinute?: number | null;
+    endMinute?: number | null;
+    attendanceUnits?: number;
+    classId?: string;
     onConflict?: SlotConflictResolution;
   }
 ): Promise<number> {
   const effectiveFrom = options?.effectiveFrom ?? null;
+  const effectiveTo = options?.effectiveTo ?? null;
   const endPeriodNum =
     options?.endPeriodNum != null && options.endPeriodNum > periodNum
       ? options.endPeriodNum
       : null;
   const onConflict = options?.onConflict ?? 'fail';
+  const attendanceUnits =
+    options?.attendanceUnits && options.attendanceUnits > 0
+      ? Math.round(options.attendanceUnits)
+      : 1;
   const targetEffectiveFrom = resolveTargetEffectiveFrom(effectiveFrom, onConflict);
 
-  const allOnDay = await db.getAllAsync<TimetableSlotWithSubject>(
+  const { startMinute, endMinute } = await resolveSlotMinutesFromTemplates(
+    db,
+    dayOfWeek,
+    periodNum,
+    endPeriodNum,
+    options?.startMinute,
+    options?.endMinute
+  );
+
+  if (startMinute !== null && endMinute !== null) {
+    const intervalCheck = validateTimeInterval(startMinute, endMinute);
+    if (!intervalCheck.valid) {
+      throw new Error(intervalCheck.error);
+    }
+  }
+
+  const candidateShape = {
+    day_of_week: dayOfWeek,
+    period_num: periodNum,
+    end_period_num: endPeriodNum,
+    start_minute: startMinute,
+    end_minute: endMinute,
+    effective_from: targetEffectiveFrom,
+    effective_to: effectiveTo,
+  };
+
+  const allOnDay = await db.getAllAsync<any>(
     `${SLOT_WITH_SUBJECT_SELECT}
      WHERE ts.day_of_week = ?
      ORDER BY ts.id ASC;`,
     [dayOfWeek]
   );
+  const mappedOnDay: TimetableSlotWithSubject[] = allOnDay.map(mapSlotWithSubjectRow);
 
-  const activeOnDay = allOnDay.filter((row) => row.effective_to === null);
+  const activeOnDay = mappedOnDay.filter((row) => row.effective_to === null);
+  const overlappingInScope = mappedOnDay.filter((row) =>
+    doSlotEntriesOverlapInTimeOrPeriod(candidateShape, row)
+  );
   const overlappingActive = activeOnDay.filter((row) =>
-    doPeriodRangesOverlap(periodNum, endPeriodNum, row.period_num, row.end_period_num)
+    doSlotEntriesOverlapInTimeOrPeriod(candidateShape, row)
   );
   const overlappingClosed =
     targetEffectiveFrom === null
-      ? allOnDay.filter(
+      ? mappedOnDay.filter(
           (row) =>
             row.effective_to !== null &&
-            doPeriodRangesOverlap(periodNum, endPeriodNum, row.period_num, row.end_period_num)
+            doSlotEntriesOverlapInTimeOrPeriod(
+              { ...candidateShape, effective_from: null, effective_to: null },
+              { ...row, effective_from: null, effective_to: null }
+            )
         )
       : [];
 
   const isExactSameSlot =
-    overlappingActive.length === 1 &&
-    overlappingActive[0].subject_id === subjectId &&
-    overlappingActive[0].period_num === periodNum &&
-    (overlappingActive[0].end_period_num ?? null) === endPeriodNum &&
-    (overlappingActive[0].needs_resolution ?? 0) === 0 &&
-    doesEffectiveStartCover(overlappingActive[0].effective_from, targetEffectiveFrom) &&
+    overlappingInScope.length === 1 &&
+    overlappingInScope[0].subject_id === subjectId &&
+    (overlappingInScope[0].needs_resolution ?? 0) === 0 &&
+    overlappingInScope[0].start_minute === startMinute &&
+    overlappingInScope[0].end_minute === endMinute &&
+    (overlappingInScope[0].effective_to ?? null) === effectiveTo &&
+    doesEffectiveStartCover(overlappingInScope[0].effective_from, targetEffectiveFrom) &&
     overlappingClosed.length === 0;
 
   if (isExactSameSlot) {
-    return overlappingActive[0].id;
+    return overlappingInScope[0].id;
   }
 
   if (
     onConflict === 'fail' &&
-    (overlappingActive.length > 0 || (targetEffectiveFrom === null && overlappingClosed.length > 0))
+    (overlappingInScope.length > 0 || (targetEffectiveFrom === null && overlappingClosed.length > 0))
   ) {
-    const overlappingRows = [...overlappingActive, ...overlappingClosed];
+    const overlappingRows = [...overlappingInScope, ...overlappingClosed];
     const names = Array.from(new Set(overlappingRows.map((s) => s.subject_name))).join(', ');
     throw new SlotConflictError(dayOfWeek, periodNum, names, endPeriodNum);
   }
 
   let newSlotId = 0;
+  const nowIso = new Date().toISOString();
+  const classId = options?.classId || generateClassId();
+
   await db.withTransactionAsync(async () => {
     if (onConflict === 'replace_prospective') {
       const changeDate = effectiveFrom ?? formatDate(new Date());
-      for (const existing of overlappingActive) {
-        await closeOrDeleteSlotForProspectiveChange(db, existing.id, changeDate);
+      for (const existing of overlappingInScope) {
+        if (effectiveTo !== null) {
+          await cutoutSlotForEditRange(db, existing, changeDate, effectiveTo);
+        } else {
+          await closeOrDeleteSlotForProspectiveChange(db, existing.id, changeDate);
+        }
       }
       await refreshNeedsResolutionForDay(db, dayOfWeek);
       const result = await db.runAsync(
-        `INSERT INTO TimetableSlots (day_of_week, period_num, end_period_num, subject_id, effective_from, effective_to, needs_resolution)
-         VALUES (?, ?, ?, ?, ?, NULL, 0);`,
-        [dayOfWeek, periodNum, endPeriodNum, subjectId, changeDate]
+        `INSERT INTO TimetableSlots (
+           class_id, day_of_week, period_num, end_period_num, start_minute, end_minute,
+           subject_id, effective_from, effective_to, attendance_units, needs_resolution, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?);`,
+        [
+          classId,
+          dayOfWeek,
+          periodNum,
+          endPeriodNum,
+          startMinute,
+          endMinute,
+          subjectId,
+          changeDate,
+          effectiveTo,
+          attendanceUnits,
+          nowIso,
+          nowIso,
+        ]
       );
       newSlotId = result.lastInsertRowId;
     } else if (onConflict === 'replace_retrospective') {
-      await deleteOverlappingSlotsForWholeSemester(db, dayOfWeek, periodNum, endPeriodNum);
+      await deleteOverlappingSlotsForWholeSemester(db, dayOfWeek, candidateShape);
       await refreshNeedsResolutionForDay(db, dayOfWeek);
       const result = await db.runAsync(
-        `INSERT INTO TimetableSlots (day_of_week, period_num, end_period_num, subject_id, effective_from, effective_to, needs_resolution)
-         VALUES (?, ?, ?, ?, NULL, NULL, 0);`,
-        [dayOfWeek, periodNum, endPeriodNum, subjectId]
+        `INSERT INTO TimetableSlots (
+           class_id, day_of_week, period_num, end_period_num, start_minute, end_minute,
+           subject_id, effective_from, effective_to, attendance_units, needs_resolution, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, 0, ?, ?);`,
+        [
+          classId,
+          dayOfWeek,
+          periodNum,
+          endPeriodNum,
+          startMinute,
+          endMinute,
+          subjectId,
+          attendanceUnits,
+          nowIso,
+          nowIso,
+        ]
       );
       newSlotId = result.lastInsertRowId;
     } else {
       const result = await db.runAsync(
-        `INSERT INTO TimetableSlots (day_of_week, period_num, end_period_num, subject_id, effective_from, effective_to, needs_resolution)
-         VALUES (?, ?, ?, ?, ?, NULL, 0);`,
-        [dayOfWeek, periodNum, endPeriodNum, subjectId, effectiveFrom]
+        `INSERT INTO TimetableSlots (
+           class_id, day_of_week, period_num, end_period_num, start_minute, end_minute,
+           subject_id, effective_from, effective_to, attendance_units, needs_resolution, created_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?);`,
+        [
+          classId,
+          dayOfWeek,
+          periodNum,
+          endPeriodNum,
+          startMinute,
+          endMinute,
+          subjectId,
+          effectiveFrom,
+          effectiveTo,
+          attendanceUnits,
+          nowIso,
+          nowIso,
+        ]
       );
       newSlotId = result.lastInsertRowId;
     }
   });
 
   return newSlotId;
+}
+
+export async function updateSlotRevision(
+  db: SQLiteDatabase,
+  slotId: number,
+  updates: {
+    dayOfWeek?: string;
+    subjectId?: number;
+    startMinute: number;
+    endMinute: number;
+    attendanceUnits?: number;
+  },
+  scope: ScheduleScopeSpec
+): Promise<number> {
+  const check = validateTimeInterval(updates.startMinute, updates.endMinute);
+  if (!check.valid) throw new Error(check.error);
+
+  const existing = await db.getFirstAsync<TimetableSlot>(
+    'SELECT * FROM TimetableSlots WHERE id = ?;',
+    [slotId]
+  );
+  if (!existing) throw new Error('Schedule revision not found.');
+
+  const targetDay = updates.dayOfWeek ?? existing.day_of_week;
+  const targetSubjectId = updates.subjectId ?? existing.subject_id;
+  const isSubjectChange = targetSubjectId !== existing.subject_id;
+  const preserveClassId = !isSubjectChange;
+  const nextClassId = isSubjectChange
+    ? generateClassId()
+    : existing.class_id || generateClassId();
+  const existingUnits = existing.attendance_units ?? 1;
+  const units =
+    updates.attendanceUnits && updates.attendanceUnits > 0
+      ? updates.attendanceUnits
+      : existingUnits > 0
+        ? existingUnits
+        : 1;
+
+  let newId = existing.id;
+  await db.withTransactionAsync(async () => {
+    if (scope.type === 'whole_semester') {
+      const nowIso = new Date().toISOString();
+      // Never retain old attendance exceptions on a replaced subject's whole-semester rewrite
+      if (isSubjectChange && existing.class_id) {
+        await db.runAsync('DELETE FROM DailyExceptions WHERE class_id = ?;', [existing.class_id]);
+      }
+      await db.runAsync(
+        `UPDATE TimetableSlots
+         SET class_id = ?, day_of_week = ?, subject_id = ?, start_minute = ?, end_minute = ?,
+             attendance_units = ?, needs_resolution = 0, updated_at = ?
+         WHERE id = ?;`,
+        [
+          nextClassId,
+          targetDay,
+          targetSubjectId,
+          updates.startMinute,
+          updates.endMinute,
+          units,
+          nowIso,
+          existing.id,
+        ]
+      );
+      newId = existing.id;
+    } else {
+      newId = await replaceSlotInScope(db, existing, {
+        subjectId: targetSubjectId,
+        dayOfWeek: targetDay,
+        periodNum: existing.period_num,
+        endPeriodNum: existing.end_period_num,
+        startMinute: updates.startMinute,
+        endMinute: updates.endMinute,
+        attendanceUnits: units,
+        effectiveFrom: scope.effectiveFrom,
+        effectiveTo: scope.effectiveTo,
+        preserveClassId,
+      });
+    }
+    await refreshNeedsResolutionForDay(db, existing.day_of_week);
+    if (targetDay !== existing.day_of_week) {
+      await refreshNeedsResolutionForDay(db, targetDay);
+    }
+  });
+
+  return newId;
+}
+
+export async function countExceptionsForClassInRange(
+  db: SQLiteDatabase,
+  classId: string | null | undefined,
+  effectiveFrom: string | null,
+  effectiveTo: string | null
+): Promise<DailyException[]> {
+  if (!classId) return [];
+  const rows = await db.getAllAsync<DailyException>(
+    'SELECT * FROM DailyExceptions WHERE class_id = ? ORDER BY date DESC;',
+    [classId]
+  );
+  return rows.filter((r) => {
+    if (effectiveFrom && r.date < effectiveFrom) return false;
+    if (effectiveTo && r.date > effectiveTo) return false;
+    return true;
+  });
+}
+
+export interface AtomicConflictResolutionInput {
+  action: 'shorten_incoming' | 'shorten_existing' | 'shift_existing' | 'replace_existing';
+  candidate: {
+    editingSlotId: number | null;
+    dayOfWeek: string;
+    subjectId: number;
+    startMinute: number;
+    endMinute: number;
+    units: number;
+    scope: ScheduleScopeSpec;
+  };
+  conflictingSlotId: number;
+  updatedExistingTimes?: { start_minute: number; end_minute: number };
+}
+
+/**
+ * Executes conflict resolution (adjusting/retiring existing slot + saving incoming slot
+ * + final overlap verification) inside a single atomic SQLite transaction.
+ */
+export async function resolveScheduleConflictAtomic(
+  db: SQLiteDatabase,
+  input: AtomicConflictResolutionInput
+): Promise<number> {
+  const { action, candidate, conflictingSlotId, updatedExistingTimes } = input;
+  const checkCand = validateTimeInterval(candidate.startMinute, candidate.endMinute);
+  if (!checkCand.valid) throw new Error(checkCand.error);
+
+  let savedSlotId = 0;
+
+  await db.withTransactionAsync(async () => {
+    const nowIso = new Date().toISOString();
+
+    if (action === 'shorten_existing' || action === 'shift_existing') {
+      if (!updatedExistingTimes) {
+        throw new Error('Updated times for existing class are required.');
+      }
+      const checkEx = validateTimeInterval(
+        updatedExistingTimes.start_minute,
+        updatedExistingTimes.end_minute
+      );
+      if (!checkEx.valid) throw new Error(checkEx.error);
+
+      const existingRow = await db.getFirstAsync<TimetableSlot>(
+        'SELECT * FROM TimetableSlots WHERE id = ?;',
+        [conflictingSlotId]
+      );
+      if (!existingRow) throw new Error('Conflicting schedule revision no longer exists.');
+
+      if (candidate.scope.type === 'whole_semester') {
+        await db.runAsync(
+          `UPDATE TimetableSlots
+           SET start_minute = ?, end_minute = ?, needs_resolution = 0, updated_at = ?
+           WHERE id = ?;`,
+          [
+            updatedExistingTimes.start_minute,
+            updatedExistingTimes.end_minute,
+            nowIso,
+            existingRow.id,
+          ]
+        );
+      } else {
+        await replaceSlotInScope(db, existingRow, {
+          subjectId: existingRow.subject_id,
+          dayOfWeek: existingRow.day_of_week,
+          periodNum: existingRow.period_num,
+          endPeriodNum: existingRow.end_period_num,
+          startMinute: updatedExistingTimes.start_minute,
+          endMinute: updatedExistingTimes.end_minute,
+          attendanceUnits: (existingRow.attendance_units ?? 1) > 0 ? existingRow.attendance_units! : 1,
+          effectiveFrom: candidate.scope.effectiveFrom,
+          effectiveTo: candidate.scope.effectiveTo,
+          preserveClassId: true,
+        });
+      }
+    } else if (action === 'replace_existing') {
+      const existingRow = await db.getFirstAsync<TimetableSlot>(
+        'SELECT * FROM TimetableSlots WHERE id = ?;',
+        [conflictingSlotId]
+      );
+      if (existingRow) {
+        if (candidate.scope.type === 'whole_semester') {
+          if (existingRow.class_id) {
+            await db.runAsync('DELETE FROM DailyExceptions WHERE class_id = ?;', [existingRow.class_id]);
+          }
+          await db.runAsync('DELETE FROM TimetableSlots WHERE id = ?;', [existingRow.id]);
+        } else {
+          await cutoutSlotForEditRange(
+            db,
+            existingRow,
+            candidate.scope.effectiveFrom,
+            candidate.scope.effectiveTo
+          );
+        }
+      }
+    }
+
+    // Apply incoming slot inside the same transaction
+    if (candidate.editingSlotId !== null) {
+      const editingRow = await db.getFirstAsync<TimetableSlot>(
+        'SELECT * FROM TimetableSlots WHERE id = ?;',
+        [candidate.editingSlotId]
+      );
+      if (!editingRow) throw new Error('Edited schedule revision no longer exists.');
+      const isSubjectChange = candidate.subjectId !== editingRow.subject_id;
+      if (candidate.scope.type === 'whole_semester') {
+        if (isSubjectChange && editingRow.class_id) {
+          await db.runAsync('DELETE FROM DailyExceptions WHERE class_id = ?;', [editingRow.class_id]);
+        }
+        const nextClassId = isSubjectChange
+          ? generateClassId()
+          : editingRow.class_id || generateClassId();
+        await db.runAsync(
+          `UPDATE TimetableSlots
+           SET class_id = ?, day_of_week = ?, subject_id = ?, start_minute = ?, end_minute = ?,
+               attendance_units = ?, needs_resolution = 0, updated_at = ?
+           WHERE id = ?;`,
+          [
+            nextClassId,
+            candidate.dayOfWeek,
+            candidate.subjectId,
+            candidate.startMinute,
+            candidate.endMinute,
+            candidate.units,
+            nowIso,
+            editingRow.id,
+          ]
+        );
+        savedSlotId = editingRow.id;
+      } else {
+        savedSlotId = await replaceSlotInScope(db, editingRow, {
+          subjectId: candidate.subjectId,
+          dayOfWeek: candidate.dayOfWeek,
+          periodNum: editingRow.period_num,
+          endPeriodNum: editingRow.end_period_num,
+          startMinute: candidate.startMinute,
+          endMinute: candidate.endMinute,
+          attendanceUnits: candidate.units,
+          effectiveFrom: candidate.scope.effectiveFrom,
+          effectiveTo: candidate.scope.effectiveTo,
+          preserveClassId: !isSubjectChange,
+        });
+      }
+    } else {
+      const res = await db.runAsync(
+        `INSERT INTO TimetableSlots (
+           class_id, day_of_week, period_num, end_period_num, start_minute, end_minute,
+           subject_id, effective_from, effective_to, attendance_units, needs_resolution, created_at, updated_at
+         ) VALUES (?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, 0, ?, ?);`,
+        [
+          generateClassId(),
+          candidate.dayOfWeek,
+          candidate.startMinute,
+          candidate.endMinute,
+          candidate.subjectId,
+          candidate.scope.effectiveFrom,
+          candidate.scope.effectiveTo,
+          candidate.units,
+          nowIso,
+          nowIso,
+        ]
+      );
+      savedSlotId = res.lastInsertRowId;
+    }
+
+    // Final invariant check inside transaction before commit: verify no remaining overlap on target day
+    const dayRows = await db.getAllAsync<TimetableSlot>(
+      'SELECT * FROM TimetableSlots WHERE day_of_week = ? AND needs_resolution = 0;',
+      [candidate.dayOfWeek]
+    );
+    for (let i = 0; i < dayRows.length; i++) {
+      for (let j = i + 1; j < dayRows.length; j++) {
+        if (doSlotEntriesOverlapInTimeOrPeriod(dayRows[i], dayRows[j])) {
+          throw new Error(
+            `Schedule conflict remains on ${candidate.dayOfWeek}. Both changes were rolled back.`
+          );
+        }
+      }
+    }
+
+    await refreshNeedsResolutionForDay(db, candidate.dayOfWeek);
+  });
+
+  return savedSlotId;
+}
+
+export async function applyShiftAllPeriods(
+  db: SQLiteDatabase,
+  plan: ShiftAllPlan,
+  scope: ScheduleScopeSpec
+): Promise<number> {
+  if (!plan.valid) {
+    throw new Error(plan.boundaryErrors[0] || 'Shift plan has unresolved conflicts.');
+  }
+  const nowIso = new Date().toISOString();
+  let updatedCount = 0;
+
+  await db.withTransactionAsync(async () => {
+    const touchedDays = new Set<string>();
+    for (const u of plan.updates) {
+      touchedDays.add(u.revision.day_of_week);
+      if (scope.type === 'whole_semester') {
+        await db.runAsync(
+          `UPDATE TimetableSlots
+           SET start_minute = ?, end_minute = ?, updated_at = ?
+           WHERE id = ?;`,
+          [u.newStartMinute, u.newEndMinute, nowIso, u.revision.id]
+        );
+      } else {
+        await replaceSlotInScope(db, u.revision as TimetableSlot, {
+          subjectId: u.revision.subject_id,
+          dayOfWeek: u.revision.day_of_week,
+          periodNum: u.revision.period_num,
+          endPeriodNum: u.revision.end_period_num,
+          startMinute: u.newStartMinute,
+          endMinute: u.newEndMinute,
+          attendanceUnits: u.revision.attendance_units > 0 ? u.revision.attendance_units : 1,
+          effectiveFrom: scope.effectiveFrom,
+          effectiveTo: scope.effectiveTo,
+          preserveClassId: true,
+        });
+      }
+      updatedCount++;
+    }
+    for (const day of touchedDays) {
+      await refreshNeedsResolutionForDay(db, day);
+    }
+  });
+
+  return updatedCount;
 }
 
 export async function deleteSlot(db: SQLiteDatabase, id: number): Promise<void> {
@@ -624,12 +1458,7 @@ export async function deleteSlotWholeSemester(db: SQLiteDatabase, id: number): P
     if ((target.needs_resolution ?? 0) === 1) {
       await db.runAsync('DELETE FROM TimetableSlots WHERE id = ?;', [target.id]);
     } else {
-      await deleteOverlappingSlotsForWholeSemester(
-        db,
-        target.day_of_week,
-        target.period_num,
-        target.end_period_num
-      );
+      await deleteOverlappingSlotsForWholeSemester(db, target.day_of_week, target);
     }
     await refreshNeedsResolutionForDay(db, target.day_of_week);
   });
@@ -650,6 +1479,27 @@ export async function deleteSlotProspective(
   }
 }
 
+export async function retireSlotInScope(
+  db: SQLiteDatabase,
+  slotId: number,
+  scope: ScheduleScopeSpec
+): Promise<void> {
+  const target = await db.getFirstAsync<TimetableSlot>(
+    'SELECT * FROM TimetableSlots WHERE id = ?;',
+    [slotId]
+  );
+  if (!target) return;
+
+  await db.withTransactionAsync(async () => {
+    if (scope.type === 'whole_semester') {
+      await db.runAsync('DELETE FROM TimetableSlots WHERE id = ?;', [target.id]);
+    } else {
+      await cutoutSlotForEditRange(db, target, scope.effectiveFrom, scope.effectiveTo);
+    }
+    await refreshNeedsResolutionForDay(db, target.day_of_week);
+  });
+}
+
 export async function resolveSlotConflict(
   db: SQLiteDatabase,
   keepSlotId: number,
@@ -663,75 +1513,75 @@ export async function resolveSlotConflict(
   if (!keepSlot) return;
 
   await db.withTransactionAsync(async () => {
+    const nowIso = new Date().toISOString();
     if (mode === 'retrospective') {
       await deleteOverlappingSlotsForWholeSemester(
         db,
         keepSlot.day_of_week,
-        keepSlot.period_num,
-        keepSlot.end_period_num,
+        keepSlot,
         keepSlot.id
       );
       await db.runAsync(
-        'UPDATE TimetableSlots SET effective_from = NULL, effective_to = NULL, needs_resolution = 0 WHERE id = ?;',
-        [keepSlot.id]
+        'UPDATE TimetableSlots SET effective_from = NULL, effective_to = NULL, needs_resolution = 0, updated_at = ? WHERE id = ?;',
+        [nowIso, keepSlot.id]
       );
     } else {
       const sameDayActive = await db.getAllAsync<TimetableSlot>(
         'SELECT * FROM TimetableSlots WHERE day_of_week = ? AND effective_to IS NULL;',
         [keepSlot.day_of_week]
       );
-      const prevDate = getPreviousDateStr(effectiveDate);
-      let hasHistoricalOverlap = false;
 
+      let hadHistoricalOverlap = false;
       for (const row of sameDayActive) {
         if (row.id === keepSlot.id) continue;
         if (
-          doPeriodRangesOverlap(
-            keepSlot.period_num,
-            keepSlot.end_period_num,
-            row.period_num,
-            row.end_period_num
+          doSlotEntriesOverlapInTimeOrPeriod(
+            { ...keepSlot, effective_from: null, effective_to: null },
+            { ...row, effective_from: null, effective_to: null }
           )
         ) {
-          if (row.effective_from && row.effective_from >= effectiveDate) {
-            await db.runAsync('DELETE FROM TimetableSlots WHERE id = ?;', [row.id]);
-          } else {
-            hasHistoricalOverlap = true;
-            await db.runAsync(
-              'UPDATE TimetableSlots SET effective_to = ?, needs_resolution = 1 WHERE id = ?;',
-              [prevDate, row.id]
-            );
+          if (!row.effective_from || row.effective_from < effectiveDate) {
+            hadHistoricalOverlap = true;
           }
+          await closeOrDeleteSlotForProspectiveChange(db, row.id, effectiveDate);
         }
       }
 
-      const keepHadPreEffectiveHistory =
-        !keepSlot.effective_from || keepSlot.effective_from < effectiveDate;
-
-      if (hasHistoricalOverlap && keepHadPreEffectiveHistory) {
-        // Split keepSlot at effectiveDate so historical conflict membership stays visible and intact
+      if ((keepSlot.needs_resolution ?? 0) === 1 && hadHistoricalOverlap && (!keepSlot.effective_from || keepSlot.effective_from < effectiveDate)) {
+        const prevDate = getPreviousDateStr(effectiveDate);
+        const keepClassId = keepSlot.class_id || generateClassId();
         await db.runAsync(
-          `INSERT INTO TimetableSlots (day_of_week, period_num, end_period_num, subject_id, effective_from, effective_to, needs_resolution)
-           VALUES (?, ?, ?, ?, ?, ?, 1);`,
+          `INSERT INTO TimetableSlots (
+             class_id, day_of_week, period_num, end_period_num, start_minute, end_minute,
+             subject_id, effective_from, effective_to, attendance_units, needs_resolution, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?);`,
           [
+            keepClassId,
             keepSlot.day_of_week,
             keepSlot.period_num,
-            keepSlot.end_period_num,
+            keepSlot.end_period_num ?? null,
+            keepSlot.start_minute ?? null,
+            keepSlot.end_minute ?? null,
             keepSlot.subject_id,
-            keepSlot.effective_from,
+            keepSlot.effective_from ?? null,
             prevDate,
+            (keepSlot.attendance_units ?? 1) > 0 ? (keepSlot.attendance_units ?? 1) : 1,
+            keepSlot.created_at || nowIso,
+            nowIso,
           ]
         );
         await db.runAsync(
-          'UPDATE TimetableSlots SET effective_from = ?, effective_to = NULL, needs_resolution = 0 WHERE id = ?;',
-          [effectiveDate, keepSlot.id]
+          'UPDATE TimetableSlots SET class_id = ?, effective_from = ?, effective_to = NULL, needs_resolution = 0, updated_at = ? WHERE id = ?;',
+          [keepClassId, effectiveDate, nowIso, keepSlot.id]
         );
       } else {
-        await db.runAsync('UPDATE TimetableSlots SET needs_resolution = 0 WHERE id = ?;', [
-          keepSlot.id,
-        ]);
+        await db.runAsync(
+          'UPDATE TimetableSlots SET effective_from = COALESCE(effective_from, ?), effective_to = NULL, needs_resolution = 0, updated_at = ? WHERE id = ?;',
+          [effectiveDate, nowIso, keepSlot.id]
+        );
       }
     }
+
     await refreshNeedsResolutionForDay(db, keepSlot.day_of_week);
   });
 }
@@ -750,20 +1600,30 @@ export async function deleteSlotByDayAndPeriod(
 
 export async function bulkInsertSlots(
   db: SQLiteDatabase,
-  slots: { day_of_week: string; period_num: number; subject_id: number }[]
+  slots: {
+    day_of_week: string;
+    period_num: number;
+    end_period_num?: number | null;
+    start_minute?: number | null;
+    end_minute?: number | null;
+    subject_id: number;
+  }[]
 ): Promise<void> {
   await db.withTransactionAsync(async () => {
-    for (const slot of slots) {
-      await addSlot(db, slot.day_of_week, slot.period_num, slot.subject_id);
+    for (const s of slots) {
+      await addSlot(db, s.day_of_week, s.period_num, s.subject_id, {
+        endPeriodNum: s.end_period_num ?? null,
+        startMinute: s.start_minute ?? null,
+        endMinute: s.end_minute ?? null,
+        onConflict: 'replace_retrospective',
+      });
     }
   });
 }
 
 /**
- * Shared atomic timetable importer used by both Onboarding and Settings.
- * Validates internal payload period-range consistency, resolves subjects case-insensitively,
- * detects overlapping period ranges against existing slots, reconciles historical versions
- * on whole-semester replacements, and commits subjects and slots together idempotently.
+ * Legacy-compatible transactional timetable importer.
+ * Never silently converts an existing theory subject into a lab (or vice versa).
  */
 export async function importTimetableData(
   db: SQLiteDatabase,
@@ -775,214 +1635,271 @@ export async function importTimetableData(
 ): Promise<ImportTimetableResult> {
   const effectiveFrom = options?.effectiveFrom ?? null;
   const onConflict = options?.onConflict ?? 'fail';
+  const targetEffectiveFrom = resolveTargetEffectiveFrom(effectiveFrom, onConflict);
 
-  interface NormalizedImportSlot {
-    day: string;
-    period_number: number;
-    end_period_number: number | null;
-    subject_raw: string;
-    is_lab: boolean;
-  }
-
-  const normalizedSlots: NormalizedImportSlot[] = [];
+  const dedupedMap = new Map<
+    string,
+    {
+      day: string;
+      period_number: number;
+      end_period_number: number | null;
+      start_minute: number | null;
+      end_minute: number | null;
+      subject_raw: string;
+      is_lab: boolean;
+      attendance_units: number;
+    }
+  >();
 
   for (const rawSlot of data.slots) {
-    const startP = rawSlot.period_number;
-    const endP =
-      rawSlot.end_period_number != null && rawSlot.end_period_number > startP
+    const endPeriod =
+      rawSlot.end_period_number != null && rawSlot.end_period_number > rawSlot.period_number
         ? rawSlot.end_period_number
         : null;
     const trimmedName = rawSlot.subject_raw.trim();
+    const startMin =
+      rawSlot.start_time !== undefined
+        ? parseClockTimeToMinutes(rawSlot.start_time, false)
+        : null;
+    const endMin =
+      rawSlot.end_time !== undefined
+        ? parseClockTimeToMinutes(rawSlot.end_time, true)
+        : null;
 
-    const exactDuplicate = normalizedSlots.find(
-      (s) =>
-        s.day === rawSlot.day &&
-        s.period_number === startP &&
-        s.end_period_number === endP &&
-        s.subject_raw.toLowerCase() === trimmedName.toLowerCase()
-    );
-    if (exactDuplicate) {
-      if (rawSlot.is_lab) exactDuplicate.is_lab = true;
-      continue;
+    const dedupeKey =
+      startMin !== null && endMin !== null
+        ? `${rawSlot.day}|${startMin}-${endMin}|${normalizeSubjectKey(trimmedName)}`
+        : `${rawSlot.day}|${rawSlot.period_number}|${endPeriod ?? rawSlot.period_number}|${normalizeSubjectKey(trimmedName)}`;
+
+    const existing = dedupedMap.get(dedupeKey);
+    if (existing) {
+      existing.is_lab = existing.is_lab || rawSlot.is_lab;
+    } else {
+      dedupedMap.set(dedupeKey, {
+        day: rawSlot.day,
+        period_number: rawSlot.period_number,
+        end_period_number: endPeriod,
+        start_minute: startMin,
+        end_minute: endMin,
+        subject_raw: trimmedName,
+        is_lab: rawSlot.is_lab,
+        attendance_units: rawSlot.attendance_units ?? 1,
+      });
     }
+  }
 
-    const overlappingPayload = normalizedSlots.find(
-      (s) =>
-        s.day === rawSlot.day &&
-        doPeriodRangesOverlap(startP, endP, s.period_number, s.end_period_number)
-    );
-    if (overlappingPayload) {
-      throw new Error(
-        `Conflicting overlapping slots on ${rawSlot.day}: "${overlappingPayload.subject_raw}" (${formatPeriodSpan(overlappingPayload.period_number, overlappingPayload.end_period_number)}) and "${trimmedName}" (${formatPeriodSpan(startP, endP)}).`
+  const normalizedSlots = Array.from(dedupedMap.values());
+
+  for (const s of normalizedSlots) {
+    if (s.start_minute === null || s.end_minute === null) {
+      const resolved = await resolveSlotMinutesFromTemplates(
+        db,
+        s.day,
+        s.period_number,
+        s.end_period_number,
+        s.start_minute,
+        s.end_minute
       );
+      s.start_minute = resolved.startMinute;
+      s.end_minute = resolved.endMinute;
     }
+  }
 
-    normalizedSlots.push({
-      day: rawSlot.day,
-      period_number: startP,
-      end_period_number: endP,
-      subject_raw: trimmedName,
-      is_lab: rawSlot.is_lab,
-    });
+  // Reject conflicting overlapping slots inside the incoming payload itself
+  for (let i = 0; i < normalizedSlots.length; i++) {
+    for (let j = i + 1; j < normalizedSlots.length; j++) {
+      const a = normalizedSlots[i];
+      const b = normalizedSlots[j];
+      if (a.day !== b.day) continue;
+      if (
+        doSlotEntriesOverlapInTimeOrPeriod(
+          {
+            day_of_week: a.day,
+            period_num: a.period_number,
+            end_period_num: a.end_period_number,
+            start_minute: a.start_minute,
+            end_minute: a.end_minute,
+            effective_from: null,
+            effective_to: null,
+          },
+          {
+            day_of_week: b.day,
+            period_num: b.period_number,
+            end_period_num: b.end_period_number,
+            start_minute: b.start_minute,
+            end_minute: b.end_minute,
+            effective_from: null,
+            effective_to: null,
+          }
+        )
+      ) {
+        throw new Error(
+          `Conflicting overlapping slots in JSON on ${a.day}: "${a.subject_raw}" and "${b.subject_raw}".`
+        );
+      }
+    }
   }
 
   const existingSubjects = await getAllSubjects(db);
-  const targetEffectiveFrom = resolveTargetEffectiveFrom(effectiveFrom, onConflict);
-  const checkHistoricalClosed = targetEffectiveFrom === null;
-  const activeSlots = await getActiveSlots(db);
-  const allSlots = checkHistoricalClosed ? await getAllSlots(db) : [];
+  const subjectByNormalized = new Map<string, Subject>();
+  for (const subj of existingSubjects) {
+    subjectByNormalized.set(normalizeSubjectKey(subj.name), subj);
+  }
 
-  const conflicts: TimetableConflict[] = [];
-  for (const incoming of normalizedSlots) {
-    const overlappingActive = activeSlots.filter(
-      (active) =>
-        active.day_of_week === incoming.day &&
-        doPeriodRangesOverlap(
-          incoming.period_number,
-          incoming.end_period_number,
-          active.period_num,
-          active.end_period_num
-        )
-    );
-    const overlappingClosed = checkHistoricalClosed
-      ? allSlots.filter(
-          (row) =>
-            row.effective_to !== null &&
-            row.day_of_week === incoming.day &&
-            doPeriodRangesOverlap(
-              incoming.period_number,
-              incoming.end_period_number,
-              row.period_num,
-              row.end_period_num
-            )
-        )
-      : [];
-
-    const isExactIdempotentMatch =
-      overlappingActive.length === 1 &&
-      (overlappingActive[0].needs_resolution ?? 0) === 0 &&
-      overlappingActive[0].subject_name.trim().toLowerCase() ===
-        incoming.subject_raw.toLowerCase() &&
-      overlappingActive[0].period_num === incoming.period_number &&
-      (overlappingActive[0].end_period_num ?? null) === incoming.end_period_number &&
-      doesEffectiveStartCover(overlappingActive[0].effective_from, targetEffectiveFrom) &&
-      overlappingClosed.length === 0;
-
-    if (isExactIdempotentMatch) {
-      continue;
-    }
-
-    const overlappingForReport =
-      overlappingActive.length > 0 ? overlappingActive : overlappingClosed;
-    if (overlappingForReport.length > 0) {
-      for (const existing of overlappingActive) {
-        conflicts.push({
-          day: incoming.day,
-          periodNum: incoming.period_number,
-          endPeriodNum: incoming.end_period_number,
-          existingSlotId: existing.id,
-          existingPeriodNum: existing.period_num,
-          existingEndPeriodNum: existing.end_period_num,
-          existingSubjectId: existing.subject_id,
-          existingSubjectName: existing.subject_name,
-          incomingSubjectName: incoming.subject_raw,
-        });
-      }
-      if (overlappingActive.length === 0 || targetEffectiveFrom === null) {
-        for (const existing of overlappingClosed) {
-          conflicts.push({
-            day: incoming.day,
-            periodNum: incoming.period_number,
-            endPeriodNum: incoming.end_period_number,
-            existingSlotId: existing.id,
-            existingPeriodNum: existing.period_num,
-            existingEndPeriodNum: existing.end_period_num,
-            existingSubjectId: existing.subject_id,
-            existingSubjectName: existing.subject_name,
-            incomingSubjectName: incoming.subject_raw,
-          });
-        }
+  // Block automatic theory <-> lab conversion
+  for (const slot of normalizedSlots) {
+    const existingSubj = subjectByNormalized.get(normalizeSubjectKey(slot.subject_raw));
+    if (existingSubj) {
+      const incomingType = slot.is_lab ? 'lab' : 'theory';
+      if (existingSubj.type !== incomingType) {
+        throw new Error(
+          `Subject "${existingSubj.name}" already exists as ${existingSubj.type}, but imported row is marked as ${incomingType}. Use the review importer or rename the lab.`
+        );
       }
     }
   }
 
-  if (conflicts.length > 0 && onConflict === 'fail') {
-    return {
-      importedSubjects: 0,
-      addedSlots: 0,
-      skippedDuplicates: 0,
-      replacedSlots: 0,
-      conflicts,
-    };
+  const existingAllSlots = await getAllSlots(db);
+  const existingActive = existingAllSlots.filter((s) => s.effective_to === null);
+  const existingClosed = existingAllSlots.filter((s) => s.effective_to !== null);
+
+  if (onConflict === 'fail') {
+    const conflicts: TimetableConflict[] = [];
+    for (const slot of normalizedSlots) {
+      const cand = {
+        day_of_week: slot.day,
+        period_num: slot.period_number,
+        end_period_num: slot.end_period_number,
+        start_minute: slot.start_minute,
+        end_minute: slot.end_minute,
+        effective_from: targetEffectiveFrom,
+        effective_to: null,
+      };
+      const overlapsActive = existingActive.filter((ex) =>
+        doSlotEntriesOverlapInTimeOrPeriod(cand, ex)
+      );
+      const overlapsClosed =
+        targetEffectiveFrom === null
+          ? existingClosed.filter((ex) =>
+              doSlotEntriesOverlapInTimeOrPeriod(
+                { ...cand, effective_from: null, effective_to: null },
+                { ...ex, effective_from: null, effective_to: null }
+              )
+            )
+          : [];
+      const existingSubj = subjectByNormalized.get(normalizeSubjectKey(slot.subject_raw));
+
+      const isIdempotentMatch =
+        overlapsActive.length === 1 &&
+        (overlapsActive[0].needs_resolution ?? 0) === 0 &&
+        existingSubj !== undefined &&
+        overlapsActive[0].subject_id === existingSubj.id &&
+        overlapsActive[0].start_minute === slot.start_minute &&
+        overlapsActive[0].end_minute === slot.end_minute &&
+        doesEffectiveStartCover(overlapsActive[0].effective_from, targetEffectiveFrom) &&
+        overlapsClosed.length === 0;
+
+      if (isIdempotentMatch) continue;
+
+      for (const ex of [...overlapsActive, ...overlapsClosed]) {
+        conflicts.push({
+          day: slot.day,
+          periodNum: slot.period_number,
+          endPeriodNum: slot.end_period_number,
+          startMinute: slot.start_minute,
+          endMinute: slot.end_minute,
+          existingSlotId: ex.id,
+          existingClassId: ex.class_id,
+          existingPeriodNum: ex.period_num,
+          existingEndPeriodNum: ex.end_period_num ?? null,
+          existingStartMinute: ex.start_minute ?? null,
+          existingEndMinute: ex.end_minute ?? null,
+          existingSubjectId: ex.subject_id,
+          existingSubjectName: ex.subject_name,
+          incomingSubjectName: slot.subject_raw,
+        });
+      }
+    }
+
+    if (conflicts.length > 0) {
+      return {
+        importedSubjects: 0,
+        addedSlots: 0,
+        skippedDuplicates: 0,
+        replacedSlots: 0,
+        conflicts,
+      };
+    }
   }
 
   let importedSubjects = 0;
   let addedSlots = 0;
   let skippedDuplicates = 0;
   let replacedSlots = 0;
+  const nowIso = new Date().toISOString();
 
   await db.withTransactionAsync(async () => {
-    const subjectMap = new Map<string, { id: number; type: 'theory' | 'lab' }>();
-    for (const s of existingSubjects) {
-      subjectMap.set(s.name.trim().toLowerCase(), { id: s.id, type: s.type });
+    const resolvedSubjects = new Map<string, { id: number; name: string; type: 'theory' | 'lab' }>();
+    for (const s of await getAllSubjects(db)) {
+      resolvedSubjects.set(normalizeSubjectKey(s.name), {
+        id: s.id,
+        name: s.name,
+        type: s.type,
+      });
     }
 
     for (const slot of normalizedSlots) {
-      const nameKey = slot.subject_raw.toLowerCase();
-      const existingSubj = subjectMap.get(nameKey);
-      if (!existingSubj) {
+      const norm = normalizeSubjectKey(slot.subject_raw);
+      if (!resolvedSubjects.has(norm)) {
         const type: 'theory' | 'lab' = slot.is_lab ? 'lab' : 'theory';
         const res = await db.runAsync('INSERT INTO Subjects (name, type) VALUES (?, ?);', [
           slot.subject_raw,
           type,
         ]);
-        subjectMap.set(nameKey, { id: res.lastInsertRowId, type });
+        resolvedSubjects.set(norm, { id: res.lastInsertRowId, name: slot.subject_raw, type });
         importedSubjects++;
-      } else if (slot.is_lab && existingSubj.type !== 'lab') {
-        await db.runAsync("UPDATE Subjects SET type = 'lab' WHERE id = ?;", [existingSubj.id]);
-        existingSubj.type = 'lab';
       }
     }
 
     const touchedDays = new Set<string>();
 
     for (const slot of normalizedSlots) {
-      const subjectInfo = subjectMap.get(slot.subject_raw.toLowerCase());
-      if (!subjectInfo) continue;
+      const subjectInfo = resolvedSubjects.get(normalizeSubjectKey(slot.subject_raw))!;
+      const cand = {
+        day_of_week: slot.day,
+        period_num: slot.period_number,
+        end_period_num: slot.end_period_number,
+        start_minute: slot.start_minute,
+        end_minute: slot.end_minute,
+        effective_from: targetEffectiveFrom,
+        effective_to: null,
+      };
 
       const currentOnDay = await db.getAllAsync<TimetableSlot>(
         'SELECT * FROM TimetableSlots WHERE day_of_week = ? ORDER BY id ASC;',
         [slot.day]
       );
       const overlappingActive = currentOnDay.filter(
-        (row) =>
-          row.effective_to === null &&
-          doPeriodRangesOverlap(
-            slot.period_number,
-            slot.end_period_number,
-            row.period_num,
-            row.end_period_num
-          )
+        (ex) => ex.effective_to === null && doSlotEntriesOverlapInTimeOrPeriod(cand, ex)
       );
-      const overlappingClosed = checkHistoricalClosed
-        ? currentOnDay.filter(
-            (row) =>
-              row.effective_to !== null &&
-              doPeriodRangesOverlap(
-                slot.period_number,
-                slot.end_period_number,
-                row.period_num,
-                row.end_period_num
-              )
-          )
-        : [];
+      const overlappingClosed =
+        targetEffectiveFrom === null
+          ? currentOnDay.filter(
+              (ex) =>
+                ex.effective_to !== null &&
+                doSlotEntriesOverlapInTimeOrPeriod(
+                  { ...cand, effective_from: null, effective_to: null },
+                  { ...ex, effective_from: null, effective_to: null }
+                )
+            )
+          : [];
 
       const isExactIdempotentMatch =
         overlappingActive.length === 1 &&
         (overlappingActive[0].needs_resolution ?? 0) === 0 &&
         overlappingActive[0].subject_id === subjectInfo.id &&
-        overlappingActive[0].period_num === slot.period_number &&
-        (overlappingActive[0].end_period_num ?? null) === slot.end_period_number &&
+        overlappingActive[0].start_minute === slot.start_minute &&
+        overlappingActive[0].end_minute === slot.end_minute &&
         doesEffectiveStartCover(overlappingActive[0].effective_from, targetEffectiveFrom) &&
         overlappingClosed.length === 0;
 
@@ -992,17 +1909,25 @@ export async function importTimetableData(
       }
 
       if (onConflict === 'replace_retrospective') {
-        const deleted = await deleteOverlappingSlotsForWholeSemester(
-          db,
-          slot.day,
-          slot.period_number,
-          slot.end_period_number
-        );
+        const deleted = await deleteOverlappingSlotsForWholeSemester(db, slot.day, cand);
         if (deleted > 0) replacedSlots += deleted;
         await db.runAsync(
-          `INSERT INTO TimetableSlots (day_of_week, period_num, end_period_num, subject_id, effective_from, effective_to, needs_resolution)
-           VALUES (?, ?, ?, ?, NULL, NULL, 0);`,
-          [slot.day, slot.period_number, slot.end_period_number, subjectInfo.id]
+          `INSERT INTO TimetableSlots (
+             class_id, day_of_week, period_num, end_period_num, start_minute, end_minute,
+             subject_id, effective_from, effective_to, attendance_units, needs_resolution, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, 0, ?, ?);`,
+          [
+            generateClassId(),
+            slot.day,
+            slot.period_number,
+            slot.end_period_number,
+            slot.start_minute,
+            slot.end_minute,
+            subjectInfo.id,
+            slot.attendance_units,
+            nowIso,
+            nowIso,
+          ]
         );
         touchedDays.add(slot.day);
         addedSlots++;
@@ -1013,16 +1938,24 @@ export async function importTimetableData(
           replacedSlots++;
         }
         await db.runAsync(
-          `INSERT INTO TimetableSlots (day_of_week, period_num, end_period_num, subject_id, effective_from, effective_to, needs_resolution)
-           VALUES (?, ?, ?, ?, ?, NULL, 0);`,
+          `INSERT INTO TimetableSlots (
+             class_id, day_of_week, period_num, end_period_num, start_minute, end_minute,
+             subject_id, effective_from, effective_to, attendance_units, needs_resolution, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, 0, ?, ?);`,
           [
+            generateClassId(),
             slot.day,
             slot.period_number,
             slot.end_period_number,
+            slot.start_minute,
+            slot.end_minute,
             subjectInfo.id,
             overlappingActive.length > 0 && onConflict === 'replace_prospective'
               ? changeDate
               : effectiveFrom,
+            slot.attendance_units,
+            nowIso,
+            nowIso,
           ]
         );
         touchedDays.add(slot.day);
@@ -1045,7 +1978,7 @@ export async function importTimetableData(
 }
 
 // ============================================================
-// Daily Exceptions
+// Daily Exceptions (Keyed by stable class_id + date, with legacy fallback)
 // ============================================================
 
 export async function getExceptionsForDate(
@@ -1063,13 +1996,56 @@ export async function setException(
   date: string,
   periodNum: number,
   subjectId: number,
-  status: 'absent' | 'cancelled'
+  status: 'absent' | 'cancelled',
+  options?: {
+    classId?: string | null;
+    startMinute?: number | null;
+    endMinute?: number | null;
+    units?: number;
+  }
 ): Promise<void> {
+  const classId = options?.classId ?? null;
+  const units = options?.units && options.units > 0 ? options.units : 1;
+
+  if (classId) {
+    await db.runAsync(
+      `INSERT INTO DailyExceptions (date, period_num, class_id, subject_id, start_minute, end_minute, units, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(date, class_id) WHERE class_id IS NOT NULL DO UPDATE SET
+         status = excluded.status,
+         period_num = excluded.period_num,
+         start_minute = excluded.start_minute,
+         end_minute = excluded.end_minute,
+         units = excluded.units;`,
+      [
+        date,
+        periodNum,
+        classId,
+        subjectId,
+        options?.startMinute ?? null,
+        options?.endMinute ?? null,
+        units,
+        status,
+      ]
+    );
+    return;
+  }
+
   await db.runAsync(
-    `INSERT INTO DailyExceptions (date, period_num, subject_id, status)
-     VALUES (?, ?, ?, ?)
-     ON CONFLICT(date, period_num, subject_id) DO UPDATE SET status = excluded.status;`,
-    [date, periodNum, subjectId, status]
+    `INSERT INTO DailyExceptions (date, period_num, class_id, subject_id, start_minute, end_minute, units, status)
+     VALUES (?, ?, NULL, ?, ?, ?, ?, ?)
+     ON CONFLICT(date, period_num, subject_id) WHERE class_id IS NULL DO UPDATE SET
+       status = excluded.status,
+       units = excluded.units;`,
+    [
+      date,
+      periodNum,
+      subjectId,
+      options?.startMinute ?? null,
+      options?.endMinute ?? null,
+      units,
+      status,
+    ]
   );
 }
 
@@ -1077,8 +2053,17 @@ export async function removeException(
   db: SQLiteDatabase,
   date: string,
   periodNum: number,
-  subjectId: number
+  subjectId: number,
+  classId?: string | null
 ): Promise<void> {
+  if (classId) {
+    await db.runAsync(
+      `DELETE FROM DailyExceptions
+       WHERE date = ? AND (class_id = ? OR (class_id IS NULL AND period_num = ? AND subject_id = ?));`,
+      [date, classId, periodNum, subjectId]
+    );
+    return;
+  }
   await db.runAsync(
     'DELETE FROM DailyExceptions WHERE date = ? AND period_num = ? AND subject_id = ?;',
     [date, periodNum, subjectId]
@@ -1106,6 +2091,7 @@ export async function resetAllData(db: SQLiteDatabase): Promise<void> {
       DELETE FROM ManualAdjustments;
       DELETE FROM DailyExceptions;
       DELETE FROM TimetableSlots;
+      DELETE FROM SubjectAliases;
       DELETE FROM Subjects;
       DELETE FROM PeriodTimings;
       DELETE FROM ExamPeriods;

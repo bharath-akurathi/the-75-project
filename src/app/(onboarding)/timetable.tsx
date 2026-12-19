@@ -22,11 +22,21 @@ import {
   addSlot,
   getAllSubjects,
   getActiveSlots,
-  importTimetableData,
+  getAllSlots,
+  getAllPeriodTimingTemplates,
+  getSubjectAliases,
+  getExceptionsBetween,
   SlotConflictError,
 } from '@/database/queries';
-import { validateTimetableJson } from '@/utils/jsonValidator';
-import { JsonPasteModal } from '@/components/JsonPasteModal';
+import { validateTimetableJson, type ValidatedTimetableData } from '@/utils/jsonValidator';
+import { JsonPasteModal, type PlannedImportSubmit } from '@/components/JsonPasteModal';
+import { ImportReviewModal } from '@/components/ImportReviewModal';
+import {
+  planTimetableImport,
+  revalidateAndApplyTimetableImport,
+  type ImportPlan,
+  type SubjectResolutionChoice,
+} from '@/services/timetableImport';
 import { Colors } from '@/theme/colors';
 import { Typography } from '@/theme/typography';
 import { Spacing, BorderRadius } from '@/theme/spacing';
@@ -38,6 +48,12 @@ export default function TimetableScreen() {
   const router = useRouter();
   const db = useSQLiteContext();
   const [showJsonModal, setShowJsonModal] = useState(false);
+  const [importDraft, setImportDraft] = useState<{
+    data: ValidatedTimetableData;
+    submit: PlannedImportSubmit;
+    resolvedSubjectsMap: Record<string, SubjectResolutionChoice>;
+    plan: ImportPlan;
+  } | null>(null);
   const [subjects, setSubjects] = useState<Subject[]>([]);
   const [slots, setSlots] = useState<TimetableSlotWithSubject[]>([]);
   const [showManual, setShowManual] = useState(false);
@@ -54,60 +70,76 @@ export default function TimetableScreen() {
   }, [db]);
 
   const handleJsonImport = async (jsonString: string) => {
-    const result = validateTimetableJson(jsonString);
+    await handleOnboardingPlannedImport({
+      jsonText: jsonString,
+      mode: 'merge',
+      effectiveFrom: null,
+      supersedeFuture: false,
+    });
+  };
+
+  const buildOnboardingPlan = async (
+    data: ValidatedTimetableData,
+    resolvedSubjectsMap: Record<string, SubjectResolutionChoice>
+  ) => {
+    const [allSubjs, aliases, allSlots, timings, exceptions] = await Promise.all([
+      getAllSubjects(db),
+      getSubjectAliases(db),
+      getAllSlots(db),
+      getAllPeriodTimingTemplates(db),
+      getExceptionsBetween(db, '1900-01-01', '2999-12-31'),
+    ]);
+
+    return planTimetableImport({
+      data,
+      mode: 'merge',
+      scope: { type: 'whole_semester', effectiveFrom: null, effectiveTo: null },
+      supersedeFuture: false,
+      existingSubjects: allSubjs,
+      existingAliases: aliases,
+      existingSlots: allSlots,
+      periodTimings: timings,
+      exceptions,
+      resolvedSubjectsMap,
+    });
+  };
+
+  const handleOnboardingPlannedImport = async (submit: PlannedImportSubmit) => {
+    const result = validateTimetableJson(submit.jsonText);
     if (!result.valid || !result.data) {
       Alert.alert('Invalid JSON', result.error || 'Unknown error');
       return;
     }
+    const plan = await buildOnboardingPlan(result.data, {});
+    setShowJsonModal(false);
+    setImportDraft({
+      data: result.data,
+      submit,
+      resolvedSubjectsMap: {},
+      plan,
+    });
+  };
 
-    const parsedData = result.data;
-
+  const handleConfirmOnboardingPlan = async () => {
+    if (!importDraft) return;
     try {
-      const importRes = await importTimetableData(db, parsedData, {
-        effectiveFrom: null,
-        onConflict: 'fail',
+      const res = await revalidateAndApplyTimetableImport(db, {
+        data: importDraft.data,
+        mode: 'merge',
+        scope: { type: 'whole_semester', effectiveFrom: null, effectiveTo: null },
+        supersedeFuture: false,
+        resolvedSubjectsMap: importDraft.resolvedSubjectsMap,
       });
-
-      if (importRes.conflicts.length > 0) {
-        const sample = importRes.conflicts
-          .slice(0, 3)
-          .map((c) => `${c.day} P${c.periodNum}: ${c.existingSubjectName} -> ${c.incomingSubjectName}`)
-          .join('\n');
-        Alert.alert(
-          'Schedule Conflict',
-          `Some periods already have a different subject:\n${sample}`,
-          [
-            { text: 'Cancel', style: 'cancel' },
-            {
-              text: 'Replace Existing',
-              onPress: async () => {
-                const resolved = await importTimetableData(db, parsedData, {
-                  effectiveFrom: null,
-                  onConflict: 'replace_retrospective',
-                });
-                setShowJsonModal(false);
-                await refreshData();
-                Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
-                Alert.alert(
-                  'Success!',
-                  `Imported ${resolved.addedSlots} slot(s) (${resolved.replacedSlots} replaced, ${resolved.skippedDuplicates} unchanged).`
-                );
-              },
-            },
-          ]
-        );
-        return;
-      }
-
-      setShowJsonModal(false);
+      setImportDraft(null);
       await refreshData();
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
       Alert.alert(
         'Success!',
-        `Imported ${importRes.importedSubjects} new subject(s) and ${importRes.addedSlots} slot(s).`
+        `Created ${res.createdSubjects} subject(s) and added ${res.addedSessions} class(es).`
       );
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'Failed to import timetable. Please try again.';
+      const message =
+        error instanceof Error ? error.message : 'Failed to import timetable. Please try again.';
       Alert.alert('Import Error', message);
     }
   };
@@ -296,10 +328,12 @@ export default function TimetableScreen() {
               <Text style={styles.dayLabel}>{day}</Text>
               <View style={styles.daySlots}>
                 {slotsByDay[day]
-                  .sort((a, b) => a.period_num - b.period_num)
-                  .map((slot) => (
+                  .sort((a, b) => (a.start_minute ?? 9999) - (b.start_minute ?? 9999) || a.period_num - b.period_num)
+                  .map((slot, idx) => (
                     <View key={slot.id} style={styles.slotChip}>
-                      <Text style={styles.slotChipPeriod}>P{slot.period_num}</Text>
+                      <Text style={styles.slotChipPeriod}>
+                        P{slot.start_minute != null || slot.period_num <= 0 ? idx + 1 : slot.period_num}
+                      </Text>
                       <Text style={styles.slotChipName} numberOfLines={1}>{slot.subject_name}</Text>
                     </View>
                   ))}
@@ -313,6 +347,22 @@ export default function TimetableScreen() {
         visible={showJsonModal}
         onClose={() => setShowJsonModal(false)}
         onImport={handleJsonImport}
+        onImportPlanned={(payload) => void handleOnboardingPlannedImport(payload)}
+      />
+
+      <ImportReviewModal
+        visible={importDraft !== null}
+        plan={importDraft?.plan ?? null}
+        onResolveSubject={async (k, c) => {
+          if (!importDraft) return;
+          const nextMap = { ...importDraft.resolvedSubjectsMap, [k]: c };
+          const nextPlan = await buildOnboardingPlan(importDraft.data, nextMap);
+          setImportDraft({ ...importDraft, resolvedSubjectsMap: nextMap, plan: nextPlan });
+        }}
+        onResolveMeeting={() => {}}
+        onSwitchToMerge={() => {}}
+        onConfirm={() => void handleConfirmOnboardingPlan()}
+        onCancel={() => setImportDraft(null)}
       />
     </SetupStep>
   );

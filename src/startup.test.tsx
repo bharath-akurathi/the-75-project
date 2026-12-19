@@ -38,6 +38,8 @@ const routes = {
   '(tabs)/index': Home,
   'manage-exams': () => null,
   'manage-subjects': () => null,
+  'manage-timings': () => null,
+  'manage-schedule': () => null,
 };
 
 beforeEach(() => jest.clearAllMocks());

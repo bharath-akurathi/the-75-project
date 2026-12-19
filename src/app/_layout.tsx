@@ -73,6 +73,8 @@ function RootNavigator() {
         <Stack.Screen name="(tabs)" options={{ animation: 'none' }} />
         <Stack.Screen name="manage-exams" />
         <Stack.Screen name="manage-subjects" />
+        <Stack.Screen name="manage-timings" />
+        <Stack.Screen name="manage-schedule" />
       </Stack.Protected>
     </Stack>
   );

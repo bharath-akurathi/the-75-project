@@ -411,6 +411,43 @@ export function buildEntireDataCsv(snapshot: FullAppDataSnapshot): string {
 
   lines.push(
     '',
+    toCsvRow(['## SCHEDULE REVISIONS']),
+    toCsvRow([
+      'Class ID',
+      'Slot ID',
+      'Day of Week',
+      'Start Time',
+      'End Time',
+      'Units',
+      'Subject ID',
+      'Subject Name',
+      'Subject Type',
+      'Effective From',
+      'Effective To',
+      'Needs Resolution',
+    ])
+  );
+  for (const slot of snapshot.slots) {
+    lines.push(
+      toCsvRow([
+        slot.class_id ?? `legacy_${slot.id}`,
+        slot.id,
+        slot.day_of_week,
+        slot.start_time ?? '',
+        slot.end_time ?? '',
+        slot.attendance_units ?? 1,
+        slot.subject_id,
+        slot.subject_name,
+        slot.subject_type,
+        slot.effective_from ?? '',
+        slot.effective_to ?? '',
+        slot.needs_resolution ?? 0,
+      ])
+    );
+  }
+
+  lines.push(
+    '',
     toCsvRow(['## EXAM PERIODS']),
     toCsvRow(['Exam ID', 'Name', 'Start Date', 'End Date'])
   );

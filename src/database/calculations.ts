@@ -26,6 +26,7 @@ import {
   parseDate,
 } from '@/utils/dateHelpers';
 import { selectEligibleSlotsForDay } from './slotEligibility';
+import { minutesToClockTime } from '@/utils/timeHelpers';
 
 // ============================================================
 // Exact 75% Threshold & Display Formatting Helpers (A5)
@@ -156,6 +157,11 @@ export interface SubjectClassEntry {
   dayOfWeek: string;
   periodNum: number;
   endPeriodNum?: number | null;
+  classId?: string;
+  slotId?: number;
+  startMinute?: number | null;
+  endMinute?: number | null;
+  units?: number;
   startTime?: string;
   endTime?: string;
   status: ClassAttendanceStatus;
@@ -170,10 +176,15 @@ export interface SubjectClassEntry {
 }
 
 export interface ScheduleSlotInput {
+  id?: number;
+  class_id?: string;
   subject_id: number;
   day_of_week: string;
   period_num: number;
   end_period_num?: number | null;
+  start_minute?: number | null;
+  end_minute?: number | null;
+  attendance_units?: number;
   start_time?: string;
   end_time?: string;
   effective_from?: string | null;
@@ -260,9 +271,15 @@ export function computeAttendanceReport({
       slotsByDay[slot.day_of_week].push(slot);
     }
 
+    const exceptionByClass = new Map<string, DailyException['status']>();
     const exceptionMap = new Map<string, DailyException['status']>();
     for (const ex of exceptions) {
-      exceptionMap.set(`${ex.date}|${ex.period_num}|${ex.subject_id}`, ex.status);
+      if (ex.class_id) {
+        exceptionByClass.set(`${ex.date}|${ex.class_id}`, ex.status);
+      } else {
+        // Only index legacy exceptions without a stable class_id
+        exceptionMap.set(`${ex.date}|${ex.period_num}|${ex.subject_id}`, ex.status);
+      }
     }
 
     const current = new Date(endDate);
@@ -279,19 +296,38 @@ export function computeAttendanceReport({
         );
         const eligibleSlots = selectEligibleSlotsForDay(daySlots, dateStr);
 
-        for (const slot of eligibleSlots) {
-
-          const exStatus = exceptionMap.get(`${dateStr}|${slot.period_num}|${slot.subject_id}`);
+        for (let idx = 0; idx < eligibleSlots.length; idx++) {
+          const slot = eligibleSlots[idx];
+          const hasClockTimes =
+            slot.start_minute !== null &&
+            slot.start_minute !== undefined &&
+            slot.end_minute !== null &&
+            slot.end_minute !== undefined;
+          const displayPeriodNum = hasClockTimes || slot.period_num <= 0 ? idx + 1 : slot.period_num;
+          const exStatus =
+            (slot.class_id ? exceptionByClass.get(`${dateStr}|${slot.class_id}`) : undefined) ??
+            (slot.period_num > 0
+              ? exceptionMap.get(`${dateStr}|${slot.period_num}|${slot.subject_id}`)
+              : undefined);
           const status: ClassAttendanceStatus = exStatus ?? 'attended';
+          const units =
+            slot.attendance_units && slot.attendance_units > 0 ? slot.attendance_units : 1;
           const acc = accumulators.get(slot.subject_id)!;
 
           if (status === 'attended') {
-            acc.rawHeld += 1;
-            acc.rawAttended += 1;
+            acc.rawHeld += units;
+            acc.rawAttended += units;
           } else if (status === 'absent') {
-            acc.rawHeld += 1;
+            acc.rawHeld += units;
           }
           // 'cancelled' contributes 0 to both held and attended
+
+          const resolvedStartTime = hasClockTimes
+            ? minutesToClockTime(slot.start_minute!)
+            : slot.start_time;
+          const resolvedEndTime = hasClockTimes
+            ? minutesToClockTime(slot.end_minute!)
+            : slot.end_time;
 
           if (!historyBySubject[slot.subject_id]) {
             historyBySubject[slot.subject_id] = [];
@@ -299,10 +335,14 @@ export function computeAttendanceReport({
           historyBySubject[slot.subject_id].push({
             date: dateStr,
             dayOfWeek,
-            periodNum: slot.period_num,
-            endPeriodNum: slot.end_period_num ?? null,
-            startTime: slot.start_time,
-            endTime: slot.end_time,
+            periodNum: displayPeriodNum,
+            endPeriodNum: hasClockTimes ? null : (slot.end_period_num ?? null),
+            ...(slot.class_id ? { classId: slot.class_id } : {}),
+            ...(slot.id !== undefined ? { slotId: slot.id } : {}),
+            ...(hasClockTimes ? { startMinute: slot.start_minute, endMinute: slot.end_minute } : {}),
+            ...(units !== 1 ? { units } : {}),
+            startTime: resolvedStartTime,
+            endTime: resolvedEndTime,
             status,
             source: 'scheduled',
             countsAsClassSession: true,
@@ -534,31 +574,43 @@ export async function getTodayStats(
   dayOfWeek: string,
   todayDate: string
 ): Promise<TodayStats> {
-  const [rawSlots, exceptions] = await Promise.all([
+  const [rawSlots, exceptions, examPeriods] = await Promise.all([
     db.getAllAsync<TimetableSlotWithSubject>(
       `SELECT ts.*, '' as subject_name, 'theory' as subject_type
        FROM TimetableSlots ts
        WHERE ts.day_of_week = ?
          AND (ts.effective_from IS NULL OR ts.effective_from <= ?)
          AND (ts.effective_to IS NULL OR ts.effective_to >= ?)
-       ORDER BY ts.period_num, ts.id;`,
+       ORDER BY COALESCE(ts.start_minute, 9999), ts.period_num, ts.id;`,
       [dayOfWeek, todayDate, todayDate]
     ),
     db.getAllAsync<DailyException>('SELECT * FROM DailyExceptions WHERE date = ?;', [todayDate]),
+    db.getAllAsync<ExamPeriod>(
+      'SELECT * FROM ExamPeriods WHERE start_date <= ? AND end_date >= ?;',
+      [todayDate, todayDate]
+    ),
   ]);
+
+  if (examPeriods.length > 0) {
+    return { totalClasses: 0, attended: 0, absent: 0, cancelled: 0 };
+  }
 
   const slots = selectEligibleSlotsForDay(rawSlots, todayDate);
 
+  const exceptionByClass = new Map<string, DailyException['status']>();
   const exceptionMap = new Map<string, DailyException['status']>();
   for (const ex of exceptions) {
-    exceptionMap.set(`${ex.period_num}|${ex.subject_id}`, ex.status);
+    if (ex.class_id) exceptionByClass.set(ex.class_id, ex.status);
+    else exceptionMap.set(`${ex.period_num}|${ex.subject_id}`, ex.status);
   }
 
   let attended = 0;
   let absent = 0;
   let cancelled = 0;
   for (const slot of slots) {
-    const status = exceptionMap.get(`${slot.period_num}|${slot.subject_id}`);
+    const status =
+      (slot.class_id ? exceptionByClass.get(slot.class_id) : undefined) ??
+      (slot.period_num > 0 ? exceptionMap.get(`${slot.period_num}|${slot.subject_id}`) : undefined);
     if (status === 'absent') absent++;
     else if (status === 'cancelled') cancelled++;
     else attended++;
